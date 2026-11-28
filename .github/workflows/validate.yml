@@ -1,0 +1,19 @@
+name: validate
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Repository checks
+        env:
+          PM_PRIVACY_TERMS: ${{ secrets.PM_PRIVACY_TERMS }}
+        run: python3 testing/validate.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s testing -p "test_*.py" -v

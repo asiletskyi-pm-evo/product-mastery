@@ -33,7 +33,7 @@ codex plugin add product-mastery@product-mastery-plugins
 
 Оновлення: `/plugin marketplace update product-mastery-plugins` у Claude Code або `codex plugin marketplace upgrade` у Codex.
 
-Потрібен Python 3.9+ (лише стандартна бібліотека).
+Потрібен Python 3.10+ (лише стандартна бібліотека).
 
 ## Де твої дані
 

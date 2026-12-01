@@ -36,7 +36,7 @@ class Base(unittest.TestCase):
     def start(self):
         self.pm("init")
         self.pm("profile-set", "--stage", "middle", "--target-stage", "senior")
-        self.pm("season-start", "--focus", PERSONA["focus"], "--levels", PERSONA["levels"])
+        self.pm("season-start", "--focus", PERSONA["focus"], "--levels", PERSONA["levels"], "--start", "2026-10-01")
 
     def add(self, ev):
         return self.pm("evidence-add", stdin=ev)
@@ -60,8 +60,8 @@ class TestStore(Base):
     def test_season_is_half_a_year(self):
         self.start()
         season = self.pm("season-show")["season"]
-        self.assertEqual(season["start"], "2026-11-27")
-        self.assertEqual(season["end"], "2027-05-26")
+        self.assertEqual(season["start"], "2026-10-01")
+        self.assertEqual(season["end"], "2027-03-31")
 
     def test_focus_size(self):
         self.pm("init")
@@ -208,6 +208,176 @@ class TestObserve(Base):
         self.pm("observe-connect", "--path", str(self.ctx))
         self.ctx.unlink()
         self.assertEqual(self.pm("observe-scan")["status"], "unavailable")
+
+
+class TestQuests(Base):
+    """Stage 0.2: quests from real work, XP only through confirmed evidence, badges, map, game modes."""
+
+    def quest(self, **over):
+        data = {"template": "experiments-stop-rule", "work": "Тест кнопки в кошику, запуск наступного тижня"}
+        data.update(over)
+        return self.pm("quest-add", stdin=data)["quest"]
+
+    def own(self, quest_id=None, **over):
+        ev = {"skill": "experiments", "level": 4, "kind": "artifact", "situation": "Тест кнопки в кошику",
+              "action": "Записала критерій зупинки до запуску", "result": "Тест зупинено за критерієм",
+              "context": "кошик", "date": "2026-11-20"}
+        if quest_id:
+            ev["quest"] = quest_id
+        ev.update(over)
+        return self.add(ev)
+
+    def test_migration_from_v1_keeps_data(self):
+        self.start()
+        self.add(PERSONA["evidence"][0])
+        shutil.rmtree(self.home / "quests")
+        (self.home / ".schema-version").write_text("1\n")
+        r = self.pm("status")
+        self.assertEqual(r["evidence_total"], 1)
+        self.assertEqual((self.home / ".schema-version").read_text().strip(), "2")
+        self.assertTrue((self.home / "quests").is_dir())
+        self.assertTrue(any(p.name.endswith("before-migration-v1") for p in (self.home / "backups").iterdir()))
+
+    def test_evidence_dates_are_checked(self):
+        self.start()
+        bad = self.pm("evidence-add", stdin=dict(PERSONA["evidence"][0], date="2027-01-01"), ok=False)
+        self.assertIn("ще не настала", bad["message"])
+        bad = self.pm("evidence-add", stdin=dict(PERSONA["evidence"][0], date="20 листопада"), ok=False)
+        self.assertIn("РРРР-ММ-ДД", bad["message"])
+
+    def test_library_filters(self):
+        lib = self.pm("quest-library", "--skill", "experiments")
+        self.assertTrue(all(t["skill"] in ("experiments", "*") for t in lib["templates"]))
+        self.assertTrue(any(t["type"] == "practice" for t in lib["templates"]))
+
+    def test_practice_needs_real_work_and_criteria(self):
+        self.start()
+        r = self.pm("quest-add", stdin={"template": "experiments-stop-rule"}, ok=False)
+        self.assertIn("реальної задачі", r["message"])
+        r = self.pm("quest-add", stdin={"skill": "experiments", "type": "practice", "title": "Тест", "work": "x"}, ok=False)
+        self.assertIn("критеріїв приймання", r["message"])
+        r = self.pm("quest-add", stdin={"template": "any-weekly-reflection"}, ok=False)
+        self.assertIn("вкажи skill", r["message"])
+
+    def test_practice_closes_only_by_confirmed_evidence(self):
+        self.start()
+        q = self.quest()
+        self.assertEqual(q["xp"], 150)
+        ev = self.own(q["id"])["evidence"]
+        self.assertEqual(self.pm("quest-list", "--status", "active")["count"], 1)
+        self.assertEqual(self.pm("quest-done", q["id"])["status"], "refused")
+        r = self.pm("evidence-confirm", ev["id"], "--kind", "observation", "--role", "аналітик")
+        self.assertEqual(r["quests_done"], [q["id"]])
+        xp = self.pm("season-show")["xp"]
+        self.assertEqual(xp["by_skill"]["experiments"], 150)
+
+    def test_link_existing_evidence_and_one_quest_per_evidence(self):
+        self.start()
+        q1, q2 = self.quest(), self.quest(work="Тест фільтрів каталогу")
+        ev = self.add(PERSONA["evidence"][0])["evidence"]  # already confirmed by an analyst
+        self.assertEqual(self.pm("quest-link", q1["id"], "--evidence", ev["id"])["status"], "done")
+        r = self.pm("quest-link", q2["id"], "--evidence", ev["id"], ok=False)
+        self.assertIn("Один доказ", r["message"])
+        other = self.add(PERSONA["evidence"][2])["evidence"]  # user-research
+        r = self.pm("quest-link", q2["id"], "--evidence", other["id"], ok=False)
+        self.assertIn("тієї ж навички", r["message"])
+
+    def test_deleting_evidence_reopens_quest(self):
+        self.start()
+        q = self.quest()
+        ev = self.own(q["id"], confirmations=[{"kind": "observation", "role": "аналітик"}])["evidence"]
+        self.assertEqual(self.pm("quest-list", "--status", "done")["count"], 1)
+        r = self.pm("evidence-delete", ev["id"])
+        self.assertEqual(r["quests_reopened"], [q["id"]])
+        self.assertEqual(self.pm("quest-list", "--status", "active")["quests"][0]["evidence"], [])
+
+    def test_undo_evidence_with_quest_is_one_step(self):
+        self.start()
+        q = self.quest()
+        self.own(q["id"], confirmations=[{"kind": "observation", "role": "аналітик"}])
+        self.assertEqual(self.pm("journal")["entries"][-1]["op"], "evidence.add")
+        self.pm("undo")
+        back = self.pm("quest-list")["quests"][0]
+        self.assertEqual((back["status"], back["evidence"]), ("active", []))
+
+    def test_quest_edit_moves_deadline_but_not_xp(self):
+        self.start()
+        q = self.quest(due="2026-12-15")
+        r = self.pm("quest-edit", q["id"], stdin={"due": "2026-12-22", "work": "Тест кнопки, старт перенесено"})
+        self.assertEqual((r["quest"]["due"], r["quest"]["xp"]), ("2026-12-22", 150))
+        r = self.pm("quest-edit", q["id"], stdin={"xp": 150}, ok=False)
+        self.assertIn("не змінюються", r["message"])
+
+    def test_quest_text_privacy(self):
+        self.start()
+        at = "@"
+        r = self.pm("quest-add", stdin={"template": "experiments-stop-rule", "work": f"тест разом з колегою x{at}example.org"}, ok=False)
+        self.assertIn("персональні дані", r["message"])
+
+    def test_non_practice_closed_by_user_without_xp(self):
+        self.start()
+        q = self.pm("quest-add", stdin={"template": "experiments-readout"})["quest"]
+        self.assertEqual(q["xp"], 0)
+        self.assertEqual(self.pm("quest-done", q["id"], "--note", "Наступного разу поріг до старту")["status"], "done")
+        self.assertEqual(self.pm("season-show")["xp"]["xp"], 0)
+
+    def test_active_quest_limit(self):
+        self.start()
+        for i in range(5):
+            self.quest(work=f"задача {i}")
+        r = self.pm("quest-add", stdin={"template": "experiments-stop-rule", "work": "ще одна"}, ok=False)
+        self.assertIn("активних квестів", r["message"])
+        q = self.pm("quest-list")["quests"][0]
+        self.assertEqual(self.pm("quest-drop", q["id"], "--reason", "проєкт закрили")["status"], "dropped")
+        self.quest(work="ще одна")
+
+    def test_badges(self):
+        self.start()
+        for ev in PERSONA["evidence"]:
+            self.add(ev)
+        badges = {b["id"]: b for b in self.pm("badges")["badges"]}
+        self.assertTrue(badges["first-external"]["earned"])
+        self.assertTrue(badges["level-confirmed"]["earned"])
+        self.assertFalse(badges["rhythm-6"]["earned"])
+        self.assertEqual(badges["rhythm-6"]["progress"], 5)
+
+    def test_game_modes_change_only_presentation(self):
+        self.start()
+        self.quest()
+        for ev in PERSONA["evidence"]:
+            self.add(ev)
+        full = self.pm("season-show")
+        self.assertIn("xp", full)
+        self.assertIn("badges", full)
+        self.pm("profile-set", "--game-mode", "restrained")
+        calm = self.pm("season-show")
+        self.assertNotIn("xp", calm)
+        self.assertNotIn("badges", calm)
+        self.assertNotIn("xp", calm["quests"][0])
+        self.assertEqual(calm["focus"], full["focus"])  # the same thresholds
+        self.assertEqual(self.pm("badges")["status"], "hidden")
+        self.pm("profile-set", "--game-mode", "minimal")
+        self.assertEqual(self.pm("map-build")["status"], "hidden")
+
+    def test_map_is_local_and_escaped(self):
+        self.start()
+        self.quest(title="<script>alert(1)</script> тест")
+        for ev in PERSONA["evidence"]:
+            self.add(ev)
+        self.pm("assess-save", stdin={"scores": [{"id": "autonomy", "self": 3, "cases": 3}, {"id": "decisions", "self": 4}]})
+        path = Path(self.pm("map-build")["path"])
+        html = path.read_text(encoding="utf-8")
+        self.assertIn("Карта прогресу", html)
+        self.assertIn("Експерименти", html)
+        self.assertIn("XP сезону", html)
+        self.assertIn("Полиця значків", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("http", html)
+        self.pm("profile-set", "--game-mode", "restrained")
+        calm = Path(self.pm("map-build")["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("XP", calm)
+        self.assertNotIn("Полиця значків", calm)
 
 
 if __name__ == "__main__":

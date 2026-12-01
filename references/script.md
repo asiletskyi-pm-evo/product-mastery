@@ -21,7 +21,7 @@ python3 "<корінь>/scripts/pm.py" <команда> [параметри]
 | Команда | Що робить |
 |---|---|
 | `init` | створює сховище (один раз) |
-| `status` | профіль, сезон, фокус, перевірка рівнів, XP |
+| `status` | профіль, сезон, фокус, перевірка рівнів, XP (лише «Повна гра») |
 | `framework-show [--brief]` / `framework-set --file` | модель навичок / замінити її своєю матрицею |
 | `profile-set --stage --target-stage --game-mode --learning-formats` | профіль; щаблі лише рекомендаційні |
 | `assess-save --file` | зберегти діагностику |
@@ -33,6 +33,14 @@ python3 "<корінь>/scripts/pm.py" <команда> [параметри]
 | `evidence-dispute <id> --facts` / `evidence-delete <id>` | оскаржити фактами / видалити |
 | `verdict-draft [--skill]` / `verdict-set --skill --verdict` | чернетка висновку / висновок користувача |
 | `pack-build` | пакет доказів у сховищі, нікуди не надсилається |
+| `quest-library [--skill] [--type] [--level]` | шаблони квестів |
+| `quest-add --file` | видати квест (JSON у stdin; `template` або власні поля, для «Практики» обовʼязково `work`) |
+| `quest-list [--status] [--season]` | квести сезону |
+| `quest-link <id> --evidence <ev-id>` | привʼязати доказ; «Практика» закривається підтвердженим доказом |
+| `quest-edit <id> --file` | змінити назву, задачу, критерії чи строк активного квесту (тип, навичка й XP не змінюються) |
+| `quest-done <id> [--note]` / `quest-drop <id> [--reason]` | закрити вправу, рефлексію чи знання / зняти квест |
+| `badges` | значки сезону з прогресом (лише «Повна гра») |
+| `map-build` | карта прогресу HTML у сховищі (не в режимі «Мінімум») |
 | `observe-connect --path --mode` / `observe-revoke` | підключити локальний контекст / відкликати згоду |
 | `observe-due` / `observe-scan` | чи пора щоденна синхронізація / прочитати зміни |
 | `observe-add --file` / `observe-review` / `observe-accept <id>` / `observe-delete <id>` | виписки на перегляд |

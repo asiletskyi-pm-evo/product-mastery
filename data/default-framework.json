@@ -92,6 +92,7 @@
     "focus_max": 3,
     "xp_per_confirmed_evidence": 100,
     "xp_per_confirmed_level": 300,
-    "season_months": 6
+    "season_months": 6,
+    "quests_active_max": 5
   }
 }

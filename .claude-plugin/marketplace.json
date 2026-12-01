@@ -1,0 +1,16 @@
+{
+  "name": "product-mastery-plugins",
+  "description": "Marketplace with the Product Mastery plugin.",
+  "owner": {
+    "name": "Andrii Siletskyi"
+  },
+  "plugins": [
+    {
+      "name": "product-mastery",
+      "version": "0.1.0",
+      "source": "./",
+      "description": "Самооцінка й розвиток продуктового менеджера: діагностика, сезон на пів року, докази з реальної роботи, чесний висновок і пакет доказів.",
+      "category": "productivity"
+    }
+  ]
+}

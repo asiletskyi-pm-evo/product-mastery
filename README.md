@@ -24,9 +24,16 @@ Claude Code:
 /plugin install product-mastery@product-mastery-plugins
 ```
 
-Codex: додай репозиторій як плагін; скіли лежать у `skills/`, маніфест — `.codex-plugin/plugin.json`.
+Codex:
 
-Потрібен Python 3.9+ (лише стандартна бібліотека).
+```
+codex plugin marketplace add asiletskyi-pm-evo/product-mastery
+codex plugin add product-mastery@product-mastery-plugins
+```
+
+Оновлення: `/plugin marketplace update product-mastery-plugins` у Claude Code або `codex plugin marketplace upgrade` у Codex.
+
+Потрібен Python 3.10+ (лише стандартна бібліотека).
 
 ## Де твої дані
 

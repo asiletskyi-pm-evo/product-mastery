@@ -2,7 +2,7 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/uk/1.1.0/), версії за [SemVer](https://semver.org/lang/uk/). Версія формату даних користувача (`.schema-version`) ведеться окремо.
 
-## [0.2.0] — не випущено
+## [0.2.0] — 2026-12-02
 
 Квести, карта прогресу і значки.
 

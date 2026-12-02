@@ -1,0 +1,105 @@
+name: release
+
+# Автоматичний реліз після злиття в main (за зразком Grow PM).
+# Якщо версії з .claude-plugin/plugin.json ще немає тегу, а верхній розділ
+# CHANGELOG — саме ця версія з датою, процес перевіряє репозиторій і публікує
+# тег та GitHub Release з нотатками з CHANGELOG. Розділ «не випущено» реліз
+# не запускає. Повторний запуск нічого не робить, якщо тег уже є.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write   # тег і реліз
+
+# Два швидкі злиття не мають змагатися за той самий реліз.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # потрібні теги для перевірки
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Read version and CHANGELOG
+        id: ver
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          version = json.load(open(".claude-plugin/plugin.json", encoding="utf-8"))["version"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          sections = re.split(r"(?m)^## ", text)[1:]
+          ready = "false"
+          if sections:
+              head, _, body = sections[0].partition("\n")
+              m = re.match(r"\[([^\]]+)\]\s*[—-]\s*(\d{4}-\d{2}-\d{2})\s*$", head.strip())
+              if m and m.group(1) == version:
+                  ready = "true"
+                  open("release-notes.md", "w", encoding="utf-8").write(body.strip() + "\n")
+          print(f"version={version}")
+          print(f"ready={ready}")
+          PY
+
+      - name: Skip if not releasable
+        id: check
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "Тег v$VERSION уже є, релізити нічого."
+          elif [ "${{ steps.ver.outputs.ready }}" != "true" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "Верхній розділ CHANGELOG не v$VERSION з датою (наприклад, «не випущено»), реліз пропущено."
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate (hard gate)
+        if: steps.check.outputs.go == 'true'
+        # Ті самі перевірки, що й у validate.yml.
+        env:
+          PM_PRIVACY_TERMS: ${{ secrets.PM_PRIVACY_TERMS }}
+        run: |
+          python3 testing/validate.py
+          python3 -m unittest discover -s testing -p "test_*.py"
+
+      - name: Create tag and GitHub Release
+        if: steps.check.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          cat >> release-notes.md <<'MD'
+
+          ### Встановлення
+
+          Claude Code:
+
+          ```
+          /plugin marketplace add asiletskyi-pm-evo/product-mastery
+          /plugin install product-mastery@product-mastery-plugins
+          ```
+
+          Codex:
+
+          ```
+          codex plugin marketplace add asiletskyi-pm-evo/product-mastery
+          codex plugin add product-mastery@product-mastery-plugins
+          ```
+
+          Потрібен Python 3.10+ (лише стандартна бібліотека).
+          MD
+          gh release create "v$VERSION" \
+            --target "${{ github.sha }}" \
+            --title "v$VERSION" \
+            --notes-file release-notes.md
+          echo "Опубліковано v$VERSION"

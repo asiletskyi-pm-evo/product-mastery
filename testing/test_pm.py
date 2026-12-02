@@ -382,3 +382,90 @@ class TestQuests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLearning(Base):
+    VISUAL = {"skill": "experiments", "format": "visual", "title": "Критерій зупинки",
+              "visual": {"idea": "Рішення про зупинку записують до старту.",
+                         "steps": [{"title": "Гіпотеза", "note": "метрика"}, {"title": "<b>Висновок</b>"}],
+                         "blocks": [{"title": "Навіщо", "points": ["чесний висновок"]}]},
+              "sources": [{"title": "Вигадана книга про експерименти", "author": "Автор А."}],
+              "next_practice": "Запиши критерій для найближчого тесту."}
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_learning_formats_are_known(self):
+        self.assertEqual(self.pm("profile-set", "--learning-formats", "visual,bogus", ok=False)["status"], "error")
+        r = self.pm("profile-set", "--learning-formats", "visual,cards")
+        self.assertEqual(r["profile"]["learning_formats"], ["visual", "cards"])
+
+    def test_visual_material_is_local_html_and_escaped(self):
+        r = self.pm("learn-save", stdin=self.VISUAL)
+        html = Path(r["files"]["html"]).read_text(encoding="utf-8")
+        self.assertIn("&lt;b&gt;Висновок&lt;/b&gt;", html)
+        self.assertNotIn("<script", html)
+        self.assertNotRegex(html, r"(src|href)=\"https?:")
+        self.assertIn("перевір перед використанням", html)
+        md = Path(r["files"]["md"]).read_text(encoding="utf-8")
+        self.assertIn("1. Гіпотеза — метрика", md)
+
+    def test_material_needs_sources_and_no_personal_data(self):
+        no_src = dict(self.VISUAL, sources=[])
+        self.assertIn("джерел", self.pm("learn-save", stdin=no_src, ok=False)["message"])
+        bad_url = dict(self.VISUAL, sources=[{"title": "X", "url": "ftp-link"}])
+        self.assertEqual(self.pm("learn-save", stdin=bad_url, ok=False)["status"], "error")
+        leak = {"skill": "experiments", "format": "audio", "title": "Аудіо", "sources": ["Книга"],
+                "body": "Пишіть на " + "someone" + "@" + "example.org"}
+        self.assertIn("персональні дані", self.pm("learn-save", stdin=leak, ok=False)["message"])
+        cards = {"skill": "experiments", "format": "cards", "title": "К", "body": "x", "sources": ["Книга"]}
+        self.assertIn("cards-add", self.pm("learn-save", stdin=cards, ok=False)["message"])
+
+    def test_cards_spaced_repetition(self):
+        r = self.pm("cards-add", stdin={"skill": "experiments", "cards": [
+            {"q": "Що таке MDE?", "a": "Мінімальний ефект, який тест здатен виявити."},
+            {"q": "що таке mde?", "a": "дубль"}, {"q": "Що таке SRM?", "a": "Перекіс розподілу вибірки."}]})
+        self.assertEqual((r["added"], r["skipped_duplicates"]), (2, 1))
+        due = self.pm("cards-due")
+        self.assertEqual(due["due"], 2)
+        first, second = due["cards"][0]["id"], due["cards"][1]["id"]
+        good = self.pm("cards-review", first, "--result", "good")
+        self.assertEqual((good["card"]["box"], good["card"]["due"]), (2, "2026-11-30"))
+        again = self.pm("cards-review", second, "--result", "again")
+        self.assertEqual((again["card"]["box"], again["card"]["due"]), (1, "2026-11-28"))
+        self.assertEqual(self.pm("cards-due")["due"], 0)
+        self.env["PM_NOW"] = "2026-11-30T09:00:00"
+        self.assertEqual(self.pm("cards-due")["due"], 2)
+
+    def test_coach_log_closes_exercise_never_practice(self):
+        ex = self.pm("quest-add", stdin={"template": "data-metrics-case"})["quest"]
+        pr = self.pm("quest-add", stdin={"template": "data-metrics-drop", "work": "розбір падіння конверсії"})["quest"]
+        session = {"skill": "data-metrics", "kind": "case", "scenario": "Метрика впала на 12% за тиждень",
+                   "went_well": ["почав із перевірки даних"], "to_improve": ["не перевірив сезонність"],
+                   "next_step": "Розібрати реальну зміну метрики"}
+        self.assertIn("to_improve", self.pm("coach-log", stdin=dict(session, to_improve=[]), ok=False)["message"])
+        self.assertIn("Практику", self.pm("coach-log", stdin=dict(session, quest=pr["id"]), ok=False)["message"])
+        r = self.pm("coach-log", stdin=dict(session, quest=ex["id"]))
+        self.assertEqual(r["quest_closed"], ex["id"])
+        quests = {q["id"]: q for q in self.pm("quest-list")["quests"]}
+        self.assertEqual((quests[ex["id"]]["status"], quests[pr["id"]]["status"]), ("done", "active"))
+        self.assertEqual(self.pm("status")["xp"]["xp"], 0)
+        self.assertEqual(self.pm("coach-history")["count"], 1)
+        self.pm("undo")
+        quests = {q["id"]: q for q in self.pm("quest-list")["quests"]}
+        self.assertEqual(quests[ex["id"]]["status"], "active")
+        self.assertEqual(self.pm("coach-history")["count"], 0)
+
+    def test_notebooklm_pack_holds_only_learning(self):
+        self.assertEqual(self.pm("notebooklm-pack", "--skill", "experiments", ok=False)["status"], "error")
+        self.add(PERSONA["evidence"][0])
+        self.pm("learn-save", stdin=self.VISUAL)
+        r = self.pm("notebooklm-pack", "--skill", "experiments")
+        folder = Path(r["path"])
+        names = sorted(p.name for p in folder.iterdir())
+        self.assertIn("README.md", names)
+        self.assertIn("sources.md", names)
+        text = "".join(p.read_text(encoding="utf-8") for p in folder.iterdir())
+        self.assertNotIn(PERSONA["evidence"][0]["situation"][:30], text)
+        self.assertIn("Вигадана книга про експерименти", text)

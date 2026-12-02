@@ -21,11 +21,17 @@ import sys
 import uuid
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FRAMEWORK = PLUGIN_ROOT / "data" / "default-framework.json"
+QUEST_LIBRARY = PLUGIN_ROOT / "data" / "quest-library.json"
+BADGES = PLUGIN_ROOT / "data" / "badges.json"
 
 VERDICTS = ["problem", "growing", "close", "ready"]  # ordered low -> high
+QUEST_TYPES = {"practice": "Практика", "exercise": "Вправа", "reflection": "Рефлексія", "knowledge": "Знання"}
+QUEST_XP_RANGE = (80, 150)
+GAME_MODES = {"full": "Повна гра", "restrained": "Стримано", "minimal": "Мінімум"}
+
 VERDICT_NAMES = {
     "ready": "Готовий до переходу",
     "close": "Близький до готовності",
@@ -198,10 +204,14 @@ def backup(store: Store, reason: str) -> Path:
 
 
 def migrate(store: Store, version: int) -> None:
-    """Placeholder for future formats: back up first, then step one version at a time."""
+    """Back up first, then step one version at a time. Each step only adds; nothing is lost."""
     backup(store, f"before-migration-v{version}")
-    # No older formats exist yet: version 1 is the first one.
-    store.p(".schema-version").write_text(f"{SCHEMA_VERSION}\n")
+    while version < SCHEMA_VERSION:
+        if version == 1:
+            # v2: quests of the season live in their own folder; evidence may point to a quest.
+            store.p("quests").mkdir(parents=True, exist_ok=True)
+        version += 1
+        store.p(".schema-version").write_text(f"{version}\n")
 
 
 # ---------------------------------------------------------------- framework helpers
@@ -220,7 +230,7 @@ def kinds(fw: dict) -> dict:
 def check_skill(fw: dict, skill: str) -> dict:
     idx = skill_index(fw)
     if skill not in idx:
-        raise PMError(f"Невідома навичка або критерій: {skill}. Список — `pm.py framework show`.")
+        raise PMError(f"Невідома навичка або критерій: {skill}. Список — `pm.py framework-show --brief`.")
     return idx[skill]
 
 
@@ -250,7 +260,7 @@ def current_season(store: Store) -> dict | None:
 def require_season(store: Store) -> dict:
     season = current_season(store)
     if not season:
-        raise PMError("Сезон ще не почато. Почни його: `pm.py season start --focus <навичка>,<навичка>`.")
+        raise PMError("Сезон ще не почато. Почни його: `pm.py season-start --focus <навичка>,<навичка> --levels <навичка>=<рівень>`.")
     return season
 
 
@@ -272,6 +282,19 @@ def privacy_problems(text: str) -> list[str]:
             found.append(label)
             break
     return found
+
+
+def check_date(value, label: str) -> str:
+    """A calendar date in YYYY-MM-DD, not in the future: evidence is about what already happened."""
+    if value in (None, ""):
+        return today()
+    try:
+        day = dt.date.fromisoformat(str(value).strip())
+    except ValueError:
+        raise PMError(f"{label}: дата має бути у форматі РРРР-ММ-ДД, а не «{value}».")
+    if day > now().date():
+        raise PMError(f"{label}: дата {day.isoformat()} ще не настала. Доказ описує те, що вже сталося.")
+    return day.isoformat()
 
 
 def all_evidence(store: Store) -> list[dict]:
@@ -314,12 +337,13 @@ def validate_evidence(fw: dict, ev: dict) -> dict:
         "result": ev["result"].strip(),
         "context": str(ev.get("context") or ev["situation"]).strip(),
         "source_ref": str(ev.get("source_ref", "")).strip(),
-        "date": ev.get("date") or today(),
+        "date": check_date(ev.get("date"), "Дата ситуації"),
         "confirmations": [
-            {"kind": c["kind"], "role": c["role"].strip(), "date": c.get("date") or today(),
+            {"kind": c["kind"], "role": c["role"].strip(), "date": check_date(c.get("date"), "Дата підтвердження"),
              "note": str(c.get("note", "")).strip()}
             for c in confirmations
         ],
+        "quest": ev.get("quest") or None,
         "gap_current_level": bool(ev.get("gap_current_level", False)),
         "origin": ev.get("origin", "manual"),
         "disputed": bool(ev.get("disputed", False)),
@@ -412,15 +436,116 @@ def compute_verdict(fw: dict, evidence: list[dict], skill: str, current: int, ta
     }
 
 
-def season_xp(fw: dict, evidence: list[dict], season: dict) -> dict:
+def focus_view(fw: dict, evidence: list[dict], season: dict) -> list[dict]:
+    idx = skill_index(fw)
+    return [dict(f, name=idx.get(f["skill"], {}).get("name", f["skill"]),
+                 check=level_check(fw, evidence, f["skill"], f["target"])) for f in season["focus"]]
+
+
+def all_quests(store: Store) -> list[dict]:
+    folder = store.p("quests")
+    if not folder.exists():
+        return []
+    items = [read_json(p) for p in sorted(folder.glob("*.json"))]
+    return [q for q in items if q]
+
+
+def evidence_xp(fw: dict, ev: dict, quests: dict) -> int:
+    """XP of one confirmed piece of evidence: the practice quest's XP if it closes one, else the default."""
+    q = quests.get(ev.get("quest") or "")
+    if q and q["type"] == "practice":
+        return int(q["xp"])
+    return int(fw["rules"]["xp_per_confirmed_evidence"])
+
+
+def in_season(e: dict, season: dict) -> bool:
+    return season["start"] <= e["date"] <= season["end"] and not e.get("disputed")
+
+
+def season_xp(fw: dict, evidence: list[dict], season: dict, quests: list[dict] | None = None) -> dict:
     rules = fw["rules"]
-    start, end = season["start"], season["end"]
-    in_season = [e for e in evidence if start <= e["date"] <= end and not e.get("disputed")]
-    confirmed = [e for e in in_season if is_confirmed(fw, e)]
+    qmap = {q["id"]: q for q in (quests or [])}
+    current = [e for e in evidence if in_season(e, season)]
+    confirmed = [e for e in current if is_confirmed(fw, e)]
     levels = [s for s in season.get("focus", []) if level_check(fw, evidence, s["skill"], s["target"])["status"] == "confirmed"]
-    xp = len(confirmed) * rules["xp_per_confirmed_evidence"] + len(levels) * rules["xp_per_confirmed_level"]
-    return {"xp": xp, "confirmed_evidence": len(confirmed), "evidence_in_season": len(in_season),
-            "external_in_season": len(confirmed), "levels_confirmed": [s["skill"] for s in levels]}
+    by_skill: dict[str, int] = {}
+    for e in confirmed:
+        by_skill[e["skill"]] = by_skill.get(e["skill"], 0) + evidence_xp(fw, e, qmap)
+    for s_ in levels:
+        by_skill[s_["skill"]] = by_skill.get(s_["skill"], 0) + rules["xp_per_confirmed_level"]
+    return {"xp": sum(by_skill.values()), "by_skill": by_skill, "confirmed_evidence": len(confirmed),
+            "evidence_in_season": len(current), "levels_confirmed": [s_["skill"] for s_ in levels]}
+
+
+def quest_state(fw: dict, quest: dict, evidence: list[dict]) -> str:
+    """A practice quest is done only by a confirmed piece of evidence linked to it."""
+    if quest["status"] == "dropped":
+        return "dropped"
+    if quest["type"] == "practice":
+        linked = [e for e in evidence if e["id"] in quest.get("evidence", []) and not e.get("disputed")]
+        return "done" if any(is_confirmed(fw, e) for e in linked) else "active"
+    return quest["status"]
+
+
+def sync_quests(store: Store, tx: "Tx", fw: dict, evidence: list[dict], quests: list[dict] | None = None) -> list[dict]:
+    """Recompute practice quests after evidence changed, inside the caller's transaction.
+    Returns the quests whose status moved."""
+    moved = []
+    ids = {e["id"] for e in evidence}
+    for q in (quests if quests is not None else all_quests(store)):
+        before = (q["status"], list(q.get("evidence", [])))
+        q["evidence"] = [i for i in q.get("evidence", []) if i in ids]
+        state = quest_state(fw, q, evidence)
+        if state != q["status"]:
+            q["status"] = state
+            q["done_date"] = today() if state == "done" else None
+            moved.append(q)
+        if (q["status"], q["evidence"]) != before:
+            tx.write_json(store.p("quests", f"{q['id']}.json"), q)
+    return moved
+
+
+def weeks_with_records(evidence: list[dict], quests: list[dict], season: dict) -> int:
+    days = [e["date"] for e in evidence if in_season(e, season)]
+    days += [q["done_date"] for q in quests if q.get("done_date") and season["start"] <= q["done_date"] <= season["end"]]
+    return len({dt.date.fromisoformat(d).isocalendar()[:2] for d in days})
+
+
+def compute_badges(fw: dict, evidence: list[dict], quests: list[dict], season: dict) -> list[dict]:
+    defs = read_json(BADGES, {"badges": []})["badges"]
+    sq = [q for q in quests if q.get("season") == season["id"]]
+    current = [e for e in evidence if in_season(e, season)]
+    focus = [f["skill"] for f in season.get("focus", [])]
+    contexts = [len({e["context"].lower() for e in current if e["skill"] == sk and is_confirmed(fw, e)}) for sk in focus]
+    values = {
+        "confirmed_evidence": sum(1 for e in current if is_confirmed(fw, e)),
+        "practice_done": sum(1 for q in sq if q["type"] == "practice" and q["status"] == "done"),
+        "reflection_done": sum(1 for q in sq if q["type"] == "reflection" and q["status"] == "done"),
+        "max_contexts": max(contexts or [0]),
+        "weeks_with_records": weeks_with_records(evidence, sq, season),
+        "levels_confirmed": len(season_xp(fw, evidence, season, quests)["levels_confirmed"]),
+        "verdicts_set": int(bool(focus) and all(sk in season.get("verdicts", {}) for sk in focus)),
+    }
+    return [{"id": b["id"], "name": b["name"], "description": b["description"], "goal": b["goal"],
+             "progress": min(values.get(b["rule"], 0), b["goal"]), "earned": values.get(b["rule"], 0) >= b["goal"]}
+            for b in defs]
+
+
+def game_mode(store: Store) -> str:
+    mode = read_json(store.p("profile.json"), {}).get("game_mode", "full")
+    return mode if mode in GAME_MODES else "full"
+
+
+def present(result: dict, mode: str) -> dict:
+    """The game mode changes only what is shown. Thresholds and evidence rules are the same in every mode."""
+    result["game_mode"] = mode
+    result["game_mode_name"] = GAME_MODES[mode]
+    if mode != "full":
+        for key in ("xp", "badges"):
+            result.pop(key, None)
+        for q in result.get("quests", []):
+            q.pop("xp", None)
+    return result
 
 
 # ---------------------------------------------------------------- commands
@@ -430,7 +555,7 @@ def cmd_init(store: Store, args) -> dict:
         store.require()
         return {"status": "exists", "home": str(store.root)}
     store.root.mkdir(parents=True, exist_ok=True)
-    for sub in ("evidence", "seasons", "observe", "observe/pending", "learning", "backups"):
+    for sub in ("evidence", "quests", "seasons", "observe", "observe/pending", "learning", "backups"):
         store.p(sub).mkdir(parents=True, exist_ok=True)
     store.p(".schema-version").write_text(f"{SCHEMA_VERSION}\n")
     with store.tx("init", "Створено сховище") as tx:
@@ -462,12 +587,14 @@ def cmd_status(store: Store, args) -> dict:
         "season": None,
     }
     if season:
+        quests = all_quests(store)
         result["season"] = {
             "id": season["id"], "start": season["start"], "end": season["end"],
-            "focus": [dict(f, check=level_check(fw, evidence, f["skill"], f["target"])) for f in season["focus"]],
-            "xp": season_xp(fw, evidence, season),
+            "focus": focus_view(fw, evidence, season),
+            "quests_active": sum(1 for q in quests if q.get("season") == season["id"] and q["status"] == "active"),
         }
-    return result
+        result["xp"] = season_xp(fw, evidence, season, quests)
+    return present(result, game_mode(store))
 
 
 def cmd_framework_show(store: Store, args) -> dict:
@@ -545,7 +672,8 @@ def cmd_assess_save(store: Store, args) -> dict:
     record = {"date": today(), "season": sid, "duration_min": data.get("duration_min"),
               "cases_used": data.get("cases_used", []), "scores": clean,
               "proposed_focus": data.get("proposed_focus", [])}
-    problems = privacy_problems(json.dumps(record, ensure_ascii=False))
+    text = " ".join([c["note"] for c in clean] + [str(x) for x in record["cases_used"]])
+    problems = privacy_problems(text)
     if problems:
         raise PMError("У діагностиці є персональні дані (" + ", ".join(problems) + ").")
     path = store.p("seasons", sid, f"assessment-{today()}.json")
@@ -561,7 +689,7 @@ def cmd_season_start(store: Store, args) -> dict:
     fw = store.framework()
     rules = fw["rules"]
     if current_season(store) and not args.replace:
-        raise PMError("Сезон уже триває. Заверши його (`season close`) або передай --replace.")
+        raise PMError("Сезон уже триває. Заверши його (`season-close`) або передай --replace.")
     focus_ids = [x.strip() for x in args.focus.split(",") if x.strip()]
     if not (rules["focus_min"] <= len(focus_ids) <= rules["focus_max"]):
         raise PMError(f"Фокус сезону — від {rules['focus_min']} до {rules['focus_max']} навичок.")
@@ -599,19 +727,20 @@ def cmd_season_show(store: Store, args) -> dict:
     fw = store.framework()
     season = require_season(store)
     evidence = all_evidence(store)
-    weeks = sorted({dt.date.fromisoformat(e["date"]).isocalendar()[:2] for e in evidence
-                    if season["start"] <= e["date"] <= season["end"]})
-    start = dt.date.fromisoformat(season["start"])
-    week_no = max(1, (now().date() - start).days // 7 + 1)
-    return {
+    quests = all_quests(store)
+    start, end = dt.date.fromisoformat(season["start"]), dt.date.fromisoformat(season["end"])
+    weeks_total = max(1, ((end - start).days + 1 + 6) // 7)
+    week_no = min(weeks_total, max(1, (now().date() - start).days // 7 + 1))
+    return present({
         "season": season,
         "week": week_no,
-        "weeks_total": 26,
-        "weeks_with_records": len(weeks),
-        "focus": [dict(f, check=level_check(fw, evidence, f["skill"], f["target"])) for f in season["focus"]],
-        "xp": season_xp(fw, evidence, season),
-        "game_mode": read_json(store.p("profile.json"), {}).get("game_mode", "full"),
-    }
+        "weeks_total": weeks_total,
+        "weeks_with_records": weeks_with_records(evidence, [q for q in quests if q.get("season") == season["id"]], season),
+        "focus": focus_view(fw, evidence, season),
+        "quests": [q for q in quests if q.get("season") == season["id"] and q["status"] == "active"],
+        "xp": season_xp(fw, evidence, season, quests),
+        "badges": compute_badges(fw, evidence, quests, season),
+    }, game_mode(store))
 
 
 def cmd_season_close(store: Store, args) -> dict:
@@ -638,10 +767,22 @@ def cmd_evidence_add(store: Store, args) -> dict:
     ev["created"] = now().isoformat()
     season = current_season(store)
     ev["season"] = season["id"] if season else None
+    quest = None
+    if ev["quest"]:
+        quest = linkable_quest(store, ev["quest"], ev["skill"])
+        quest["evidence"] = quest.get("evidence", []) + [ev["id"]]
+    evidence = all_evidence(store) + [ev]
+    moved = []
     with store.tx("evidence.add", ev["id"]) as tx:
         tx.write_json(store.p("evidence", f"{ev['id']}.json"), ev)
-    evidence = all_evidence(store)
+        if quest:
+            tx.write_json(store.p("quests", f"{quest['id']}.json"), quest)
+            quests = [quest if q["id"] == quest["id"] else q for q in all_quests(store)]
+            moved = sync_quests(store, tx, fw, evidence, quests)
     result = {"status": "added", "evidence": ev, "confirmed": is_confirmed(fw, ev)}
+    if quest:
+        result["quest"] = {"id": quest["id"], "status": quest["status"]}
+        result["quests_done"] = [q["id"] for q in moved if q["status"] == "done"]
     if not result["confirmed"]:
         result["note"] = ("Доказ власний: XP не нараховується і рівень не відкривається, "
                           "доки немає зовнішнього підтвердження.")
@@ -662,9 +803,15 @@ def cmd_evidence_confirm(store: Store, args) -> dict:
     conf = {"kind": args.kind, "role": args.role, "date": args.date or today(), "note": args.note or ""}
     ev["confirmations"] = ev.get("confirmations", []) + [conf]
     ev = dict(validate_evidence(fw, ev), id=ev["id"], created=ev["created"], season=ev.get("season"))
+    ev["quest"] = ev.get("quest")
     with store.tx("evidence.confirm", args.id) as tx:
         tx.write_json(path, ev)
-    return {"status": "confirmed" if is_confirmed(fw, ev) else "updated", "evidence": ev}
+        evidence = [e if e["id"] != ev["id"] else ev for e in all_evidence(store)]
+        moved = sync_quests(store, tx, fw, evidence)
+    result = {"status": "confirmed" if is_confirmed(fw, ev) else "updated", "evidence": ev}
+    if moved:
+        result["quests_done"] = [q["id"] for q in moved if q["status"] == "done"]
+    return result
 
 
 def cmd_evidence_list(store: Store, args) -> dict:
@@ -686,9 +833,14 @@ def cmd_evidence_dispute(store: Store, args) -> dict:
         raise PMError(f"Доказ {args.id} не знайдено.")
     ev["disputed"] = True
     ev["dispute_facts"] = args.facts
+    fw = store.framework()
     with store.tx("evidence.dispute", args.id) as tx:
         tx.write_json(path, ev)
-    return {"status": "disputed", "id": args.id}
+        moved = sync_quests(store, tx, fw, [e if e["id"] != ev["id"] else ev for e in all_evidence(store)])
+    result = {"status": "disputed", "id": args.id}
+    if moved:
+        result["quests_reopened"] = [q["id"] for q in moved if q["status"] == "active"]
+    return result
 
 
 def cmd_evidence_delete(store: Store, args) -> dict:
@@ -699,8 +851,12 @@ def cmd_evidence_delete(store: Store, args) -> dict:
         raise PMError(f"Доказ {args.id} не знайдено.")
     result = {"status": "deleted", "id": args.id}
     season = current_season(store)
+    fw = store.framework()
     with store.tx("evidence.delete", args.id) as tx:
         tx.delete(path)
+        moved = sync_quests(store, tx, fw, [e for e in all_evidence(store) if e["id"] != args.id])
+        if moved:
+            result["quests_reopened"] = [q["id"] for q in moved if q["status"] == "active"]
         if ev.get("origin") == "observe" and not ev.get("disputed") and season:
             if "incomplete_picture" not in season.get("notices", []):
                 season.setdefault("notices", []).append("incomplete_picture")
@@ -778,6 +934,250 @@ def cmd_pack_build(store: Store, args) -> dict:
     with store.tx("pack.build", season["id"]) as tx:
         tx.write(path, "\n".join(lines))
     return {"status": "built", "path": str(path)}
+
+
+# -------- quests
+
+def quest_library() -> dict:
+    return read_json(QUEST_LIBRARY, {"types": [], "templates": []})
+
+
+def linkable_quest(store: Store, quest_id: str, skill: str) -> dict:
+    q = read_json(store.p("quests", f"{quest_id}.json"))
+    if not q:
+        raise PMError(f"Квест {quest_id} не знайдено.")
+    if q["status"] == "dropped":
+        raise PMError("Квест знято. Доказ до нього не привʼязується.")
+    if q["skill"] != skill:
+        raise PMError(f"Квест розвиває {q['skill']}, а доказ про {skill}. Привʼяжи доказ до квесту тієї ж навички.")
+    return q
+
+
+def cmd_quest_library(store: Store, args) -> dict:
+    lib = quest_library()
+    items = lib["templates"]
+    if args.skill:
+        items = [t for t in items if t["skill"] in (args.skill, "*")]
+    if args.type:
+        items = [t for t in items if t["type"] == args.type]
+    if args.level:
+        items = [t for t in items if t["levels"][0] <= args.level <= t["levels"][1]]
+    return {"types": lib["types"], "count": len(items), "templates": items}
+
+
+def cmd_quest_add(store: Store, args) -> dict:
+    """Issue a quest tied to the user's real work. A template is a starting point, not the quest itself."""
+    store.require()
+    fw = store.framework()
+    season = require_season(store)
+    data = read_input(args.file)
+    if data.get("template"):
+        tpl = next((t for t in quest_library()["templates"] if t["id"] == data["template"]), None)
+        if not tpl:
+            raise PMError(f"Шаблон квесту {data['template']} не знайдено. Список — `pm.py quest-library`.")
+        data = dict({k: v for k, v in tpl.items() if k not in ("id", "levels")}, **{k: v for k, v in data.items() if k != "template"},
+                    template=tpl["id"])
+        if data.get("skill") == "*":
+            raise PMError("Цей шаблон підходить до будь-якої навички: вкажи skill.")
+    for key in ("skill", "type", "title"):
+        if not str(data.get(key, "")).strip():
+            raise PMError(f"Бракує поля квесту: {key}.")
+    check_skill(fw, data["skill"])
+    qtype = data["type"]
+    if qtype not in QUEST_TYPES:
+        raise PMError(f"Тип квесту: {', '.join(QUEST_TYPES)}.")
+    acceptance = [str(a).strip() for a in data.get("acceptance") or [] if str(a).strip()]
+    if not acceptance:
+        raise PMError("Квест без критеріїв приймання не видаю: допиши, що саме зараховується.")
+    if qtype == "practice":
+        xp = int(data.get("xp") or 120)
+        lo, hi = QUEST_XP_RANGE
+        if not lo <= xp <= hi:
+            raise PMError(f"XP за «Практику» — від {lo} до {hi}.")
+        if not str(data.get("work", "")).strip():
+            raise PMError("«Практика» привʼязується до реальної задачі: заповни поле work (яка задача з твоєї роботи).")
+    else:
+        xp = 0
+    active = [q for q in all_quests(store) if q.get("season") == season["id"] and q["status"] == "active"]
+    limit = int(fw["rules"].get("quests_active_max", 5))
+    if len(active) >= limit:
+        raise PMError(f"Уже {len(active)} активних квестів. Закрий або зніми один, щоб не розпорошуватись.")
+    due = data.get("due")
+    if due:
+        try:
+            due = dt.date.fromisoformat(str(due)).isoformat()
+        except ValueError:
+            raise PMError(f"Строк квесту має бути у форматі РРРР-ММ-ДД, а не «{due}».")
+    quest = {
+        "id": new_id("q"), "season": season["id"], "skill": data["skill"], "type": qtype,
+        "title": str(data["title"]).strip(), "work": str(data.get("work", "")).strip(),
+        "why": str(data.get("why", "")).strip(), "acceptance": acceptance,
+        "evidence_hint": str(data.get("evidence_hint", "")).strip(), "xp": xp, "due": due,
+        "template": data.get("template"), "status": "active", "evidence": [], "created": today(), "done_date": None,
+        "focus": data["skill"] in {f["skill"] for f in season["focus"]},
+    }
+    text = " ".join([quest["title"], quest["work"], quest["why"], quest["evidence_hint"], *quest["acceptance"]])
+    problems = privacy_problems(text)
+    if problems:
+        raise PMError("У квесті є персональні дані (" + ", ".join(problems) + "). Залиш лише ролі.")
+    with store.tx("quest.add", quest["id"]) as tx:
+        tx.write_json(store.p("quests", f"{quest['id']}.json"), quest)
+    result = {"status": "added", "quest": quest}
+    if not quest["focus"]:
+        result["note"] = "Навичка не у фокусі сезону. Квест видано, але маршрут сезону будується навколо фокусу."
+    return present(result_with_quests(result), game_mode(store))
+
+
+def result_with_quests(result: dict) -> dict:
+    if "quest" in result:
+        result["quests"] = [result["quest"]]
+    return result
+
+
+def cmd_quest_list(store: Store, args) -> dict:
+    store.require()
+    season = current_season(store)
+    items = all_quests(store)
+    sid = args.season or (season["id"] if season else None)
+    if sid:
+        items = [q for q in items if q.get("season") == sid]
+    if args.status:
+        items = [q for q in items if q["status"] == args.status]
+    return present({"count": len(items), "quests": items}, game_mode(store))
+
+
+def cmd_quest_link(store: Store, args) -> dict:
+    store.require()
+    fw = store.framework()
+    ev = read_json(store.p("evidence", f"{args.evidence}.json"))
+    if not ev:
+        raise PMError(f"Доказ {args.evidence} не знайдено.")
+    q = linkable_quest(store, args.id, ev["skill"])
+    if ev.get("quest") and ev["quest"] != q["id"]:
+        raise PMError(f"Доказ уже закриває квест {ev['quest']}. Один доказ — один квест, щоб XP не рахувався двічі.")
+    ev["quest"] = q["id"]
+    if ev["id"] not in q.get("evidence", []):
+        q["evidence"] = q.get("evidence", []) + [ev["id"]]
+    evidence = [e if e["id"] != ev["id"] else ev for e in all_evidence(store)]
+    with store.tx("quest.link", f"{q['id']} ← {ev['id']}") as tx:
+        tx.write_json(store.p("evidence", f"{ev['id']}.json"), ev)
+        tx.write_json(store.p("quests", f"{q['id']}.json"), q)
+        sync_quests(store, tx, fw, evidence, [q if x["id"] == q["id"] else x for x in all_quests(store)])
+    result = {"status": q["status"], "quest": q, "confirmed": is_confirmed(fw, ev)}
+    if q["type"] == "practice" and q["status"] != "done":
+        result["note"] = "Квест закриється, коли доказ підтвердить хтось ззовні. Без цього XP не нараховується."
+    return present(result_with_quests(result), game_mode(store))
+
+
+def cmd_quest_edit(store: Store, args) -> dict:
+    """Reword an active quest or move its deadline. Type, skill and XP stay: they were agreed at issue."""
+    store.require()
+    path = store.p("quests", f"{args.id}.json")
+    q = read_json(path)
+    if not q:
+        raise PMError(f"Квест {args.id} не знайдено.")
+    if q["status"] != "active":
+        raise PMError("Змінювати можна лише активний квест.")
+    data = read_input(args.file)
+    locked = sorted(set(data) & {"type", "skill", "xp", "status", "evidence", "season", "id"})
+    if locked:
+        raise PMError("Ці поля квесту не змінюються: " + ", ".join(locked) + ". Зніми квест і видай новий.")
+    for key in ("title", "work", "why", "evidence_hint"):
+        if key in data:
+            q[key] = str(data[key]).strip()
+    if "acceptance" in data:
+        q["acceptance"] = [str(a).strip() for a in data["acceptance"] or [] if str(a).strip()]
+        if not q["acceptance"]:
+            raise PMError("Квест без критеріїв приймання не лишаю: допиши, що саме зараховується.")
+    if "due" in data:
+        try:
+            q["due"] = dt.date.fromisoformat(str(data["due"])).isoformat() if data["due"] else None
+        except ValueError:
+            raise PMError(f"Строк квесту має бути у форматі РРРР-ММ-ДД, а не «{data['due']}».")
+    if q["type"] == "practice" and not q["work"]:
+        raise PMError("«Практика» привʼязується до реальної задачі: поле work не може бути порожнім.")
+    text = " ".join([q["title"], q["work"], q["why"], q["evidence_hint"], *q["acceptance"]])
+    if privacy_problems(text):
+        raise PMError("У квесті є персональні дані. Залиш лише ролі.")
+    with store.tx("quest.edit", q["id"]) as tx:
+        tx.write_json(path, q)
+    return present(result_with_quests({"status": "saved", "quest": q}), game_mode(store))
+
+
+def cmd_quest_done(store: Store, args) -> dict:
+    """Exercise, reflection and knowledge are closed by the user. Practice closes only by confirmed evidence."""
+    store.require()
+    path = store.p("quests", f"{args.id}.json")
+    q = read_json(path)
+    if not q:
+        raise PMError(f"Квест {args.id} не знайдено.")
+    if q["type"] == "practice":
+        return {"status": "refused", "quest": q,
+                "message": "«Практику» закриває лише підтверджений доказ: `pm.py quest-link` і зовнішнє підтвердження."}
+    if q["status"] != "active":
+        raise PMError(f"Квест уже має статус {q['status']}.")
+    q["status"], q["done_date"] = "done", today()
+    q["note"] = (args.note or "").strip()
+    if privacy_problems(q["note"]):
+        raise PMError("У нотатці є персональні дані. Залиш лише ролі.")
+    with store.tx("quest.done", q["id"]) as tx:
+        tx.write_json(path, q)
+    return {"status": "done", "quest": q, "note": "Цей тип квесту готує до практики і XP не дає."}
+
+
+def cmd_quest_drop(store: Store, args) -> dict:
+    store.require()
+    path = store.p("quests", f"{args.id}.json")
+    q = read_json(path)
+    if not q:
+        raise PMError(f"Квест {args.id} не знайдено.")
+    if q["status"] == "done":
+        raise PMError("Квест уже закрито. Щоб прибрати його, видали або оскарж доказ, що його закрив.")
+    q["status"], q["drop_reason"] = "dropped", (args.reason or "").strip()
+    with store.tx("quest.drop", q["id"]) as tx:
+        tx.write_json(path, q)
+    return {"status": "dropped", "quest": q, "note": "Знятий квест нічим не карається."}
+
+
+def cmd_badges(store: Store, args) -> dict:
+    store.require()
+    mode = game_mode(store)
+    if mode != "full":
+        return present({"status": "hidden", "message": f"У режимі «{GAME_MODES[mode]}» значків немає. Змінити: `pm.py profile-set --game-mode full`."}, mode)
+    fw = store.framework()
+    season = require_season(store)
+    badges = compute_badges(fw, all_evidence(store), all_quests(store), season)
+    return present({"season": season["id"], "earned": sum(b["earned"] for b in badges), "badges": badges}, mode)
+
+
+def cmd_map_build(store: Store, args) -> dict:
+    """The progress map as one local HTML file. It is not published or sent anywhere by the script."""
+    store.require()
+    mode = game_mode(store)
+    if mode == "minimal":
+        return {"status": "hidden", "game_mode": mode,
+                "message": "У режимі «Мінімум» карти немає: лише маршрут, докази й висновок. Змінити: `pm.py profile-set --game-mode restrained`."}
+    import pm_map  # local module next to this script
+    fw = store.framework()
+    season = require_season(store)
+    evidence, quests = all_evidence(store), all_quests(store)
+    assessments = sorted(p for d in store.p("seasons").glob("*") for p in d.glob("assessment-*.json"))
+    data = {
+        "today": today(), "mode": mode, "framework": fw, "season": season,
+        "profile": read_json(store.p("profile.json"), {}),
+        "focus": focus_view(fw, evidence, season),
+        "quests": [q for q in quests if q.get("season") == season["id"] and q["status"] != "dropped"],
+        "xp": season_xp(fw, evidence, season, quests) if mode == "full" else None,
+        "badges": compute_badges(fw, evidence, quests, season) if mode == "full" else None,
+        "assessments": [read_json(p) for p in (assessments[:1] + assessments[-1:] if len(assessments) > 1 else assessments)],
+        "seasons_closed": sum(1 for d in store.p("seasons").glob("*/season.json") if (read_json(d) or {}).get("status") == "closed"),
+    }
+    html_text = pm_map.render(data)
+    path = store.p("seasons", season["id"], "map.html")
+    with store.tx("map.build", season["id"]) as tx:
+        tx.write(path, html_text)
+    return {"status": "built", "path": str(path), "game_mode": mode,
+            "note": "Файл лише у твоєму сховищі. Опублікувати його можна тільки з твого окремого «так»."}
 
 
 # -------- observe: one source in this stage, the user's local context file
@@ -1035,6 +1435,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verdict", required=True)
     p.add_argument("--note")
     add("pack-build", cmd_pack_build)
+    p = add("quest-library", cmd_quest_library)
+    p.add_argument("--skill")
+    p.add_argument("--type", choices=sorted(QUEST_TYPES))
+    p.add_argument("--level", type=int)
+    p = add("quest-add", cmd_quest_add)
+    p.add_argument("--file")
+    p = add("quest-list", cmd_quest_list)
+    p.add_argument("--status", choices=["active", "done", "dropped"])
+    p.add_argument("--season")
+    p = add("quest-link", cmd_quest_link)
+    p.add_argument("id")
+    p.add_argument("--evidence", required=True)
+    p = add("quest-edit", cmd_quest_edit)
+    p.add_argument("id")
+    p.add_argument("--file")
+    p = add("quest-done", cmd_quest_done)
+    p.add_argument("id")
+    p.add_argument("--note")
+    p = add("quest-drop", cmd_quest_drop)
+    p.add_argument("id")
+    p.add_argument("--reason")
+    add("badges", cmd_badges)
+    add("map-build", cmd_map_build)
     p = add("observe-connect", cmd_observe_connect)
     p.add_argument("--path", required=True)
     p.add_argument("--mode", choices=["on-demand", "daily"], default="on-demand")
@@ -1062,6 +1485,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     args = build_parser().parse_args(argv)
     store = Store(home())
     try:

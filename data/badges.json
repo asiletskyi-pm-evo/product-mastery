@@ -1,0 +1,22 @@
+{
+  "name": "Значки за віхи",
+  "note": "Значки лише відзначають віхи сезону. Вони не дають XP, не впливають на рівень і не показуються в режимах «Стримано» та «Мінімум». Щоденних серій немає: пропуск тижня нічим не карається.",
+  "badges": [
+    {"id": "first-external", "name": "Перший зовнішній доказ", "rule": "confirmed_evidence", "goal": 1,
+     "description": "Хтось ззовні підтвердив твій реальний випадок."},
+    {"id": "first-practice", "name": "Перша «Практика»", "rule": "practice_done", "goal": 1,
+     "description": "Квест «Практика» закрито підтвердженим доказом."},
+    {"id": "three-practice", "name": "Три практики", "rule": "practice_done", "goal": 3,
+     "description": "Три квести «Практика» закрито підтвердженими доказами."},
+    {"id": "new-context", "name": "Новий контекст", "rule": "max_contexts", "goal": 3,
+     "description": "Одна навичка фокусу підтверджена в трьох різних ситуаціях."},
+    {"id": "rhythm-6", "name": "6 тижнів ритму", "rule": "weeks_with_records", "goal": 6,
+     "description": "Записи в шести різних тижнях сезону. Тижні не обовʼязково йдуть підряд."},
+    {"id": "three-reflections", "name": "Три розбори", "rule": "reflection_done", "goal": 3,
+     "description": "Три рефлексії про власні випадки."},
+    {"id": "level-confirmed", "name": "Рівень підтверджено", "rule": "levels_confirmed", "goal": 1,
+     "description": "Поведінка цільового рівня однієї навички пройшла поріг доказів."},
+    {"id": "honest-verdict", "name": "Чесний висновок", "rule": "verdicts_set", "goal": 1,
+     "description": "Висновок поставлено для кожної навички фокусу."}
+  ]
+}

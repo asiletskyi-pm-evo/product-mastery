@@ -1,13 +1,75 @@
 {
   "note": "Вигадана персона для тестів. Будь-який збіг з реальними людьми чи компаніями випадковий.",
-  "profile": {"stage": "middle", "target_stage": "senior"},
+  "profile": {
+    "stage": "middle",
+    "target_stage": "senior"
+  },
   "focus": "experiments,user-research,influence",
   "levels": "experiments=3,user-research=3,influence=2",
   "evidence": [
-    {"skill": "experiments", "level": 4, "kind": "artifact", "situation": "Тест кнопки оформлення в кошику", "action": "Записала критерій зупинки до запуску", "result": "Тест зупинено на 9-й день за критерієм", "context": "кошик", "confirmations": [{"kind": "observation", "role": "аналітик"}]},
-    {"skill": "experiments", "level": 4, "kind": "tracker", "situation": "Тест фільтрів каталогу", "action": "Зупинила тест за записаним порогом падіння конверсії", "result": "Відкат без втрат, висновок у журналі рішень", "context": "каталог", "source_ref": "задача тесту фільтрів"},
-    {"skill": "user-research", "level": 4, "kind": "artifact", "situation": "Команда хотіла прибрати фільтр за брендом", "action": "Провела 5 інтервʼю з покупцями", "result": "Фільтр лишили, бренд додали в підказки пошуку", "context": "фільтри"},
-    {"skill": "influence", "level": 3, "kind": "observation", "situation": "Суміжна команда хотіла зсунути запуск", "action": "Показала дані тесту й запропонувала поетапний запуск", "result": "Домовились без ескалації", "context": "запуск фільтрів", "source_ref": "відгук керівника"},
-    {"skill": "influence", "level": 3, "kind": "artifact", "situation": "Розбіжність щодо пріоритетів зі службою підтримки", "action": "Зібрала спільну зустріч і варіанти з цифрами", "result": "Спільний план на квартал", "context": "пріоритети підтримки", "confirmations": [{"kind": "observation", "role": "керівник підтримки"}]}
+    {
+      "skill": "experiments",
+      "level": 4,
+      "kind": "artifact",
+      "situation": "Тест кнопки оформлення в кошику",
+      "action": "Записала критерій зупинки до запуску",
+      "result": "Тест зупинено на 9-й день за критерієм",
+      "context": "кошик",
+      "confirmations": [
+        {
+          "kind": "observation",
+          "role": "аналітик"
+        }
+      ],
+      "date": "2026-10-08"
+    },
+    {
+      "skill": "experiments",
+      "level": 4,
+      "kind": "tracker",
+      "situation": "Тест фільтрів каталогу",
+      "action": "Зупинила тест за записаним порогом падіння конверсії",
+      "result": "Відкат без втрат, висновок у журналі рішень",
+      "context": "каталог",
+      "source_ref": "задача тесту фільтрів",
+      "date": "2026-10-22"
+    },
+    {
+      "skill": "user-research",
+      "level": 4,
+      "kind": "artifact",
+      "situation": "Команда хотіла прибрати фільтр за брендом",
+      "action": "Провела 5 інтервʼю з покупцями",
+      "result": "Фільтр лишили, бренд додали в підказки пошуку",
+      "context": "фільтри",
+      "date": "2026-11-05"
+    },
+    {
+      "skill": "influence",
+      "level": 3,
+      "kind": "observation",
+      "situation": "Суміжна команда хотіла зсунути запуск",
+      "action": "Показала дані тесту й запропонувала поетапний запуск",
+      "result": "Домовились без ескалації",
+      "context": "запуск фільтрів",
+      "source_ref": "відгук керівника",
+      "date": "2026-10-15"
+    },
+    {
+      "skill": "influence",
+      "level": 3,
+      "kind": "artifact",
+      "situation": "Розбіжність щодо пріоритетів зі службою підтримки",
+      "action": "Зібрала спільну зустріч і варіанти з цифрами",
+      "result": "Спільний план на квартал",
+      "context": "пріоритети підтримки",
+      "confirmations": [
+        {
+          "kind": "observation",
+          "role": "керівник підтримки"
+        }
+      ],
+      "date": "2026-11-12"
+    }
   ]
 }

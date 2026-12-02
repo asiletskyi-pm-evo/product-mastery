@@ -4,6 +4,7 @@
 1. Версія однакова в маніфестах, README і CHANGELOG.
 2. Скіли: frontmatter, назва = тека, опис до 400 символів, розділ «## Routing», посилання на протоколи існують.
 3. Модель навичок: унікальні ідентифікатори, напрями, ознаки для рівнів 1–5, правила.
+   Квести і значки: шаблони посилаються на наявні навички, «Практика» є для кожної навички, XP лише в «Практики».
 4. Приватність: жодних адрес пошти, телефонів, внутрішніх адрес і заборонених слів у текстах репозиторію.
    Заборонені слова (назви компаній тощо) задає сам власник: змінна PM_PRIVACY_TERMS (через кому)
    або локальний файл .privacy-terms, який не комітиться. Сам список у репозиторії не лежить.
@@ -116,12 +117,50 @@ def check_framework() -> None:
     if [lv["level"] for lv in fw["levels"]] != [1, 2, 3, 4, 5]:
         err("framework: рівні мають бути 1–5")
     for key in ("min_situations", "min_sources", "min_external", "focus_min", "focus_max",
-                "xp_per_confirmed_evidence", "xp_per_confirmed_level", "season_months"):
+                "xp_per_confirmed_evidence", "xp_per_confirmed_level", "season_months", "quests_active_max"):
         if key not in fw["rules"]:
             err(f"framework: у rules бракує {key}")
     kinds = {k["id"]: k for k in fw["evidence_kinds"]}
     if any(kinds[k]["external"] for k in ("self", "exercise", "artifact")):
         err("framework: самооцінка, вправа і власний артефакт не можуть бути зовнішніми")
+
+
+def check_quests_and_badges() -> None:
+    fw = json.loads((ROOT / "data/default-framework.json").read_text(encoding="utf-8"))
+    skills = {x["id"] for x in fw["skills"]} | {c["id"] for c in fw["criteria"]} | {"*"}
+    lib = json.loads((ROOT / "data/quest-library.json").read_text(encoding="utf-8"))
+    types = {t["id"] for t in lib["types"]}
+    if types != {"practice", "exercise", "reflection", "knowledge"}:
+        err("quest-library: типи квестів мають бути practice, exercise, reflection, knowledge")
+    ids = [t["id"] for t in lib["templates"]]
+    if len(ids) != len(set(ids)):
+        err("quest-library: повторювані ідентифікатори шаблонів")
+    for t in lib["templates"]:
+        where = f"quest-library: {t['id']}"
+        if t["skill"] not in skills:
+            err(f"{where}: невідома навичка {t['skill']}")
+        if t["type"] not in types:
+            err(f"{where}: невідомий тип {t['type']}")
+        if not t.get("acceptance"):
+            err(f"{where}: немає критеріїв приймання")
+        lo, hi = t["levels"]
+        if not 1 <= lo <= hi <= 5:
+            err(f"{where}: рівні мають бути в межах 1–5")
+        if t["type"] == "practice" and not 80 <= t.get("xp", 0) <= 150:
+            err(f"{where}: XP «Практики» — від 80 до 150")
+        if t["type"] != "practice" and t.get("xp"):
+            err(f"{where}: XP дає лише «Практика»")
+    covered = {t["skill"] for t in lib["templates"] if t["type"] == "practice"}
+    for sk in sorted({x["id"] for x in fw["skills"]} - covered):
+        err(f"quest-library: немає «Практики» для навички {sk}")
+    rules = {"confirmed_evidence", "practice_done", "reflection_done", "max_contexts", "weeks_with_records",
+             "levels_confirmed", "verdicts_set"}
+    badges = json.loads((ROOT / "data/badges.json").read_text(encoding="utf-8"))["badges"]
+    for b in badges:
+        if b["rule"] not in rules:
+            err(f"badges: {b['id']} має невідоме правило {b['rule']}")
+        if int(b["goal"]) < 1:
+            err(f"badges: {b['id']} — ціль має бути від 1")
 
 
 # ---------------------------------------------------------------- 4. privacy
@@ -201,6 +240,7 @@ if __name__ == "__main__":
     version = check_versions()
     n_skills = check_skills()
     check_framework()
+    check_quests_and_badges()
     n_files = check_privacy()
     self_test()
     terms_note = "зі списком заборонених слів" if privacy_terms() else "без списку заборонених слів (PM_PRIVACY_TERMS або .privacy-terms)"

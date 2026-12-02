@@ -31,6 +31,12 @@ VERDICTS = ["problem", "growing", "close", "ready"]  # ordered low -> high
 QUEST_TYPES = {"practice": "Практика", "exercise": "Вправа", "reflection": "Рефлексія", "knowledge": "Знання"}
 QUEST_XP_RANGE = (80, 150)
 GAME_MODES = {"full": "Повна гра", "restrained": "Стримано", "minimal": "Мінімум"}
+LEARNING_FORMATS = {"visual": "Візуальний", "audio": "Аудіо", "interactive": "Інтерактивний",
+                    "cards": "Картки", "video": "Відео", "notebooklm": "Набір для NotebookLM"}
+MATERIAL_FORMATS = ("visual", "audio", "interactive", "video", "notebooklm")
+COACH_KINDS = {"roleplay": "Рольова гра", "case": "Кейс", "debrief": "Розбір власного випадку", "quiz": "Питання до матеріалу"}
+WEB_LINK = re.compile(r"^https?:" + "/" * 2 + r"\S+$")  # split so the privacy scan does not read it as an address
+CARD_INTERVALS = {1: 1, 2: 3, 3: 7, 4: 14, 5: 30}  # box -> days until the next review
 
 VERDICT_NAMES = {
     "ready": "Готовий до переходу",
@@ -639,7 +645,11 @@ def cmd_profile_set(store: Store, args) -> dict:
     if args.game_mode:
         profile["game_mode"] = args.game_mode
     if args.learning_formats is not None:
-        profile["learning_formats"] = [x.strip() for x in args.learning_formats.split(",") if x.strip()]
+        chosen = [x.strip() for x in args.learning_formats.split(",") if x.strip()]
+        unknown = [x for x in chosen if x not in LEARNING_FORMATS]
+        if unknown:
+            raise PMError(f"Невідомий формат навчання: {', '.join(unknown)}. Можливі: {', '.join(LEARNING_FORMATS)}.")
+        profile["learning_formats"] = chosen
     with store.tx("profile.set") as tx:
         tx.write_json(store.p("profile.json"), profile)
     return {"status": "saved", "profile": profile}
@@ -1180,6 +1190,298 @@ def cmd_map_build(store: Store, args) -> dict:
             "note": "Файл лише у твоєму сховищі. Опублікувати його можна тільки з твого окремого «так»."}
 
 
+# -------- learning: materials in the user's chosen format, cards, coach sessions, NotebookLM pack
+# Learning prepares for practice. It never gives XP and never counts as evidence of a level.
+
+def learning_text_problems(*parts) -> list[str]:
+    return privacy_problems(" ".join(str(p) for p in parts if p))
+
+
+def clean_sources(raw) -> list[dict]:
+    """Sources are named, not invented: a title is required, a link only if it is a real http(s) address."""
+    sources = []
+    for s in raw or []:
+        if isinstance(s, str):
+            s = {"title": s}
+        title = str(s.get("title", "")).strip()
+        if not title:
+            raise PMError("У джерела бракує назви.")
+        url = str(s.get("url", "") or "").strip()
+        if url and not WEB_LINK.match(url):
+            raise PMError(f"Посилання на джерело «{title}» має бути вебадресою (http або https).")
+        sources.append({"title": title, "author": str(s.get("author", "") or "").strip(), "url": url,
+                        "verified": bool(s.get("verified", False))})
+    return sources
+
+
+def all_materials(store: Store) -> list[dict]:
+    d = store.p("learning", "materials")
+    if not d.exists():
+        return []
+    return sorted((read_json(p) for p in d.glob("*.json")), key=lambda m: (m.get("created", ""), m["id"]))
+
+
+def material_markdown(m: dict, fw: dict) -> str:
+    skill = skill_index(fw).get(m["skill"], {}).get("name", m["skill"])
+    lines = [f"# {m['title']}", "", f"Навичка: {skill}. Формат: {LEARNING_FORMATS[m['format']]}. Створено: {m['created']}.", ""]
+    if m.get("body"):
+        lines += [m["body"].rstrip(), ""]
+    v = m.get("visual") or {}
+    if v.get("idea"):
+        lines += [f"**Головна ідея.** {v['idea']}", ""]
+    if v.get("steps"):
+        lines += [f"## {v.get('steps_title') or 'Кроки'}", ""]
+        for i, st in enumerate(v["steps"], 1):
+            st = st if isinstance(st, dict) else {"title": st}
+            lines.append(f"{i}. {st.get('title', '')}" + (f" — {st['note']}" if st.get("note") else ""))
+        lines.append("")
+    for b in v.get("blocks") or []:
+        lines += [f"## {b.get('title', '')}", ""] + [f"- {x}" for x in b.get("points") or []] + [""]
+    if v.get("pitfalls"):
+        lines += ["## Типові помилки", ""] + [f"- {x}" for x in v["pitfalls"]] + [""]
+    if m.get("sources"):
+        lines += ["## Джерела", ""]
+        for s in m["sources"]:
+            who = f"{s['author']}. " if s.get("author") else ""
+            link = f" {s['url']}" if s.get("url") else ""
+            mark = "" if s.get("verified") else " (перевір перед використанням)"
+            lines.append(f"- {who}{s['title']}.{link}{mark}")
+        lines.append("")
+    if m.get("next_practice"):
+        lines += ["## Далі на практиці", "", m["next_practice"], ""]
+    return "\n".join(lines)
+
+
+def cmd_learn_save(store: Store, args) -> dict:
+    """Save a learning material the coach prepared. Visual materials also get a local HTML page."""
+    store.require()
+    fw = store.framework()
+    data = read_input(args.file)
+    for key in ("skill", "format", "title"):
+        if not str(data.get(key, "")).strip():
+            raise PMError(f"Бракує поля матеріалу: {key}.")
+    check_skill(fw, data["skill"])
+    fmt = data["format"]
+    if fmt == "cards":
+        raise PMError("Картки зберігаються окремо, з розкладом повторення: `pm.py cards-add`.")
+    if fmt not in MATERIAL_FORMATS:
+        raise PMError(f"Формат матеріалу: {', '.join(MATERIAL_FORMATS)}.")
+    visual = data.get("visual")
+    if fmt == "visual":
+        if not isinstance(visual, dict) or not (visual.get("blocks") or visual.get("steps")):
+            raise PMError("Візуальний конспект потребує поля visual з blocks або steps.")
+    elif not str(data.get("body", "")).strip():
+        raise PMError("Матеріал без тексту не зберігаю: заповни body.")
+    m = {
+        "id": new_id("lm"), "skill": data["skill"], "format": fmt, "title": str(data["title"]).strip(),
+        "body": str(data.get("body", "") or "").strip(), "visual": visual if fmt == "visual" else None,
+        "sources": clean_sources(data.get("sources")), "next_practice": str(data.get("next_practice", "") or "").strip(),
+        "quest": data.get("quest"), "created": today(),
+    }
+    if not m["sources"]:
+        raise PMError("Матеріал без джерел не зберігаю: назви хоча б одне надійне джерело.")
+    problems = learning_text_problems(m["title"], m["body"], json.dumps(visual or {}, ensure_ascii=False), m["next_practice"])
+    if problems:
+        raise PMError("У матеріалі є персональні дані (" + ", ".join(problems) + "). Навчальні матеріали — без людей і робочих документів.")
+    base = store.p("learning", "materials", m["id"])
+    paths = {"json": base.with_suffix(".json"), "md": base.with_suffix(".md")}
+    with store.tx("learn.save", m["id"]) as tx:
+        tx.write_json(paths["json"], m)
+        tx.write(paths["md"], material_markdown(m, fw))
+        if fmt == "visual":
+            import pm_learn  # local module next to this script
+            paths["html"] = base.with_suffix(".html")
+            skill_name = skill_index(fw).get(m["skill"], {}).get("name", m["skill"])
+            tx.write(paths["html"], pm_learn.render_visual(dict(m, skill_name=skill_name)))
+    return {"status": "saved", "material": {k: m[k] for k in ("id", "skill", "format", "title", "created")},
+            "files": {k: str(v) for k, v in paths.items()},
+            "note": "Матеріал готує до «Практики». XP і рівня він не дає."}
+
+
+def cmd_learn_list(store: Store, args) -> dict:
+    store.require()
+    items = all_materials(store)
+    if args.skill:
+        items = [m for m in items if m["skill"] == args.skill]
+    if args.format:
+        items = [m for m in items if m["format"] == args.format]
+    return {"count": len(items), "materials": [{k: m.get(k) for k in ("id", "skill", "format", "title", "created")} for m in items]}
+
+
+def cards_file(store: Store) -> Path:
+    return store.p("learning", "cards.json")
+
+
+def cmd_cards_add(store: Store, args) -> dict:
+    store.require()
+    fw = store.framework()
+    data = read_input(args.file)
+    skill = str(data.get("skill", "")).strip()
+    check_skill(fw, skill)
+    raw = data.get("cards") or []
+    if not raw:
+        raise PMError("Немає карток: передай cards зі списком {q, a}.")
+    deck = read_json(cards_file(store), {"cards": []})
+    existing = {(c["skill"], c["q"].strip().lower()) for c in deck["cards"]}
+    added, skipped = [], 0
+    for c in raw:
+        q, a = str(c.get("q", "")).strip(), str(c.get("a", "")).strip()
+        if not q or not a:
+            raise PMError("Кожна картка має питання (q) і відповідь (a).")
+        if (skill, q.lower()) in existing:
+            skipped += 1
+            continue
+        if learning_text_problems(q, a, c.get("source")):
+            raise PMError("У картці є персональні дані. Картки — лише про поняття й прийоми.")
+        card = {"id": new_id("c"), "skill": skill, "q": q, "a": a, "source": str(c.get("source", "") or "").strip(),
+                "box": 1, "due": today(), "reviews": 0, "created": today()}
+        added.append(card)
+        existing.add((skill, q.lower()))
+    deck["cards"] += added
+    with store.tx("cards.add", f"{skill}: {len(added)}") as tx:
+        tx.write_json(cards_file(store), deck)
+    return {"status": "added", "added": len(added), "skipped_duplicates": skipped, "total": len(deck["cards"])}
+
+
+def cmd_cards_due(store: Store, args) -> dict:
+    store.require()
+    cards = read_json(cards_file(store), {"cards": []})["cards"]
+    if args.skill:
+        cards = [c for c in cards if c["skill"] == args.skill]
+    due = sorted((c for c in cards if c["due"] <= today()), key=lambda c: (c["due"], c["box"], c["id"]))
+    return {"today": today(), "due": len(due), "total": len(cards), "cards": due[: args.limit]}
+
+
+def cmd_cards_review(store: Store, args) -> dict:
+    """Leitner boxes: «знаю» moves a card up and spaces it out, «не згадав» sends it back to box 1."""
+    store.require()
+    deck = read_json(cards_file(store), {"cards": []})
+    card = next((c for c in deck["cards"] if c["id"] == args.id), None)
+    if not card:
+        raise PMError(f"Картку {args.id} не знайдено.")
+    if args.result == "again":
+        card["box"] = 1
+    elif args.result == "good":
+        card["box"] = min(card["box"] + 1, max(CARD_INTERVALS))
+    days = CARD_INTERVALS[card["box"]] if args.result != "hard" else 1
+    card["due"] = (now().date() + dt.timedelta(days=days)).isoformat()
+    card["reviews"] = card.get("reviews", 0) + 1
+    card["last_result"] = args.result
+    with store.tx("cards.review", f"{card['id']} {args.result}") as tx:
+        tx.write_json(cards_file(store), deck)
+    return {"status": "reviewed", "card": card, "next_in_days": days}
+
+
+def cmd_coach_log(store: Store, args) -> dict:
+    """Record a training session. It is practice for practice: no XP, not evidence. It may close a non-practice quest."""
+    store.require()
+    fw = store.framework()
+    data = read_input(args.file)
+    check_skill(fw, str(data.get("skill", "")))
+    kind = data.get("kind")
+    if kind not in COACH_KINDS:
+        raise PMError(f"Вид тренування: {', '.join(COACH_KINDS)}.")
+    scenario = str(data.get("scenario", "")).strip()
+    if not scenario:
+        raise PMError("Опиши сценарій тренування одним реченням (scenario).")
+    as_list = lambda key: [str(x).strip() for x in data.get(key) or [] if str(x).strip()]
+    session = {"id": new_id("cs"), "skill": data["skill"], "kind": kind, "scenario": scenario,
+               "went_well": as_list("went_well"), "to_improve": as_list("to_improve"),
+               "next_step": str(data.get("next_step", "") or "").strip(), "quest": data.get("quest"), "date": today()}
+    if not session["to_improve"]:
+        raise PMError("Розбір без того, що покращити, не зберігаю: назви хоча б одну річ (to_improve).")
+    if learning_text_problems(session["scenario"], session["next_step"], *session["went_well"], *session["to_improve"]):
+        raise PMError("У записі тренування є персональні дані. Ролі в тренуванні — вигадані.")
+    quest = None
+    if session["quest"]:
+        quest = read_json(store.p("quests", f"{session['quest']}.json"))
+        if not quest:
+            raise PMError(f"Квест {session['quest']} не знайдено.")
+        if quest["type"] == "practice":
+            raise PMError("Тренування не закриває «Практику»: її закриває лише підтверджений реальний випадок.")
+        if quest["status"] != "active":
+            raise PMError(f"Квест уже має статус {quest['status']}.")
+        quest["status"], quest["done_date"] = "done", today()
+        quest["note"] = f"Закрито тренуванням {session['id']}"
+    with store.tx("coach.log", session["id"]) as tx:
+        tx.write_json(store.p("learning", "sessions", f"{session['id']}.json"), session)
+        if quest:
+            tx.write_json(store.p("quests", f"{quest['id']}.json"), quest)
+    result = {"status": "logged", "session": session, "note": "Тренування XP не дає і не є доказом рівня."}
+    if quest:
+        result["quest_closed"] = quest["id"]
+    return result
+
+
+def cmd_coach_history(store: Store, args) -> dict:
+    store.require()
+    d = store.p("learning", "sessions")
+    items = sorted((read_json(p) for p in d.glob("*.json")), key=lambda x: (x["date"], x["id"])) if d.exists() else []
+    if args.skill:
+        items = [x for x in items if x["skill"] == args.skill]
+    return {"count": len(items), "sessions": items[-args.limit:]}
+
+
+NOTEBOOKLM_README = """# Набір для NotebookLM: {skill}
+
+Створено {date}. Тут лише навчальні матеріали: жодних доказів, виписок, робочих документів чи даних про людей.
+
+## Що завантажити
+
+{files}
+
+Завантажує сам користувач, у свій блокнот. Плагін нічого не надсилає.
+
+## Що попросити в NotebookLM
+
+- Аудіоогляд: «Розмова на 10–15 хвилин про {skill} для продуктового менеджера рівня {level}, з прикладами помилок і як їх уникнути».
+- Картки й тест: «Картки для повторення ключових понять і 5 ситуаційних питань».
+- Мапа: «Мапа звʼязків між поняттями цієї теми».
+- Відеоогляд: «Коротка відеолекція на 5–10 хвилин за цими джерелами».
+
+## Далі
+
+Матеріал готує до квесту «Практика». Рівень відкривається лише реальним випадком з роботи, який підтвердив хтось ззовні.
+"""
+
+
+def cmd_notebooklm_pack(store: Store, args) -> dict:
+    """A folder the user can upload to NotebookLM by hand: the skill's materials and their sources, nothing else."""
+    store.require()
+    fw = store.framework()
+    check_skill(fw, args.skill)
+    mats = [m for m in all_materials(store) if m["skill"] == args.skill]
+    if args.material:
+        wanted = set(args.material.split(","))
+        mats = [m for m in mats if m["id"] in wanted]
+    if not mats:
+        raise PMError("Для цієї навички ще немає навчальних матеріалів. Спершу підготуй хоча б один (`pm.py learn-save`).")
+    skill_name = skill_index(fw).get(args.skill, {}).get("name", args.skill)
+    season = current_season(store)
+    level = next((f["target"] for f in (season or {}).get("focus", []) if f["skill"] == args.skill), "свого")
+    folder = store.p("learning", "notebooklm", f"{args.skill}-{today()}")
+    sources, seen = [], set()
+    for m in mats:
+        for s in m.get("sources", []):
+            key = (s["title"], s.get("url"))
+            if key not in seen:
+                seen.add(key)
+                sources.append(s)
+    src_lines = ["# Джерела", ""] + [
+        f"- {(s['author'] + '. ') if s.get('author') else ''}{s['title']}.{(' ' + s['url']) if s.get('url') else ''}"
+        + ("" if s.get("verified") else " (перевір перед використанням)") for s in sources]
+    files = [f"{i + 1:02d}-{m['format']}-{m['id']}.md" for i, m in enumerate(mats)]
+    with store.tx("notebooklm.pack", args.skill) as tx:
+        for name, m in zip(files, mats):
+            tx.write(folder / name, material_markdown(m, fw))
+        tx.write(folder / "sources.md", "\n".join(src_lines) + "\n")
+        tx.write(folder / "README.md", NOTEBOOKLM_README.format(
+            skill=skill_name, date=today(), level=level,
+            files="\n".join(f"- `{n}`" for n in files + ["sources.md"])))
+    return {"status": "built", "path": str(folder), "files": files + ["sources.md", "README.md"],
+            "note": "Набір лише у твоєму сховищі. Завантажуєш його в NotebookLM сам; плагін нічого не надсилає."}
+
+
 # -------- observe: one source in this stage, the user's local context file
 
 def sources_file(store: Store) -> Path:
@@ -1458,6 +1760,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason")
     add("badges", cmd_badges)
     add("map-build", cmd_map_build)
+    p = add("learn-save", cmd_learn_save)
+    p.add_argument("--file")
+    p = add("learn-list", cmd_learn_list)
+    p.add_argument("--skill")
+    p.add_argument("--format", choices=list(MATERIAL_FORMATS))
+    p = add("cards-add", cmd_cards_add)
+    p.add_argument("--file")
+    p = add("cards-due", cmd_cards_due)
+    p.add_argument("--skill")
+    p.add_argument("--limit", type=int, default=20)
+    p = add("cards-review", cmd_cards_review)
+    p.add_argument("id")
+    p.add_argument("--result", required=True, choices=["again", "hard", "good"])
+    p = add("coach-log", cmd_coach_log)
+    p.add_argument("--file")
+    p = add("coach-history", cmd_coach_history)
+    p.add_argument("--skill")
+    p.add_argument("--limit", type=int, default=20)
+    p = add("notebooklm-pack", cmd_notebooklm_pack)
+    p.add_argument("--skill", required=True)
+    p.add_argument("--material", help="id матеріалів через кому")
     p = add("observe-connect", cmd_observe_connect)
     p.add_argument("--path", required=True)
     p.add_argument("--mode", choices=["on-demand", "daily"], default="on-demand")

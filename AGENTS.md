@@ -14,6 +14,7 @@
 | `scripts/pm.py` | усі записи в дані користувача |
 | `scripts/pm_map.py` | лише складає HTML карти прогресу з даних, які передає `pm.py`; нічого не читає і не пише |
 | `data/quest-library.json`, `data/badges.json` | шаблони квестів і значки за віхи |
+| `.github/workflows/release.yml` | автоматичний реліз після злиття в `main`: тег і GitHub Release, коли верхній розділ CHANGELOG — поточна версія з датою |
 | `testing/` | `validate.py`, модульні тести, вигадані персони |
 
 ## Незмінні правила
@@ -30,3 +31,4 @@
 - Версія однакова в `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, `README.md`, `CHANGELOG.md` (перевіряє `validate.py`).
 - Зміна формату даних підвищує `SCHEMA_VERSION` у `pm.py` і додає крок міграції з резервною копією.
 - Зміни в `main` — лише через pull request і лише зі згоди власника репозиторію.
+- Реліз виходить сам після злиття, якщо в CHANGELOG у версії стоїть дата. Поки версія не готова до випуску, розділ має позначку «не випущено». Тег і реліз вручну не створюються.

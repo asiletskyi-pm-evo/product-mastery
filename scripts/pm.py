@@ -1718,6 +1718,171 @@ def cmd_observe_delete(store: Store, args) -> dict:
     return {"status": "deleted", "id": args.id}
 
 
+# -------- growth/v1: progress back into the user's own Grow PM profile
+# The script writes outside the store only here: one managed region in one file the user names,
+# and only with the confirmation code of the exact change the user was shown.
+
+def plugin_version() -> str:
+    return (read_json(PLUGIN_ROOT / ".claude-plugin" / "plugin.json", {}) or {}).get("version", "")
+
+
+def growth_data(store: Store) -> dict:
+    import pm_growth  # noqa: F401  (keeps the import error close to the command)
+    fw = store.framework()
+    profile = read_json(store.p("profile.json"), {})
+    stages = {s["id"]: s["name"] for s in fw.get("stages", [])}
+    season = current_season(store)
+    data = {
+        "today": today(), "version": plugin_version(),
+        "stage_name": stages.get(profile.get("stage") or ""), "target_stage_name": stages.get(profile.get("target_stage") or ""),
+        "season": None, "focus": [], "quests": [], "quest_types": QUEST_TYPES,
+        "skill_names": {k: v.get("name", k) for k, v in skill_index(fw).items()},
+        "min_situations": fw["rules"]["min_situations"], "min_sources": fw["rules"]["min_sources"],
+        "min_external": fw["rules"]["min_external"], "map_path": None,
+    }
+    if not season:
+        return data
+    evidence = all_evidence(store)
+    start, end = dt.date.fromisoformat(season["start"]), dt.date.fromisoformat(season["end"])
+    weeks_total = max(1, ((end - start).days + 1 + 6) // 7)
+    data.update(season={k: season[k] for k in ("id", "start", "end")}, weeks_total=weeks_total,
+                week=min(weeks_total, max(1, (now().date() - start).days // 7 + 1)))
+    for f in focus_view(fw, evidence, season):
+        chosen = season.get("verdicts", {}).get(f["skill"])
+        if chosen:
+            name, src = chosen["name"], f"твій висновок від {chosen['date']}"
+        else:
+            draft = compute_verdict(fw, evidence, f["skill"], f["current"], f["target"])
+            name, src = draft["verdict_name"], "чернетка за доказами"
+        data["focus"].append(dict(f, verdict_name=name, verdict_source=src))
+    data["quests"] = [q for q in all_quests(store) if q.get("season") == season["id"] and q["status"] == "active"]
+    map_file = store.p("seasons", season["id"], "map.html")
+    if map_file.exists() and game_mode(store) != "minimal":
+        data["map_path"] = str(map_file)
+    return data
+
+
+def growth_target(store: Store, raw: str | None) -> Path:
+    state = read_json(store.p("growth", "state.json"), {}) or {}
+    if not raw and not state.get("target"):
+        raise PMError("Вкажи файл профілю Grow PM: --target <шлях до local-context.md>.")
+    path = Path(raw or state["target"]).expanduser().resolve()
+    if not path.is_file():
+        raise PMError(f"Файлу {path} немає. Блок записується лише в наявний профіль.")
+    if path.suffix.lower() != ".md":
+        raise PMError("Блок growth записується лише в markdown-файл профілю (.md).")
+    for root, label in ((store.root.resolve(), "сховища Product Mastery"), (PLUGIN_ROOT.resolve(), "самого плагіна")):
+        if path == root or root in path.parents:
+            raise PMError(f"Файл лежить усередині {label}. Потрібен твій профіль Grow PM.")
+    return path
+
+
+def growth_plan(store: Store, target: Path) -> dict:
+    import pm_growth
+    block = pm_growth.build_block(growth_data(store))
+    problems = privacy_problems(block)
+    if problems:
+        raise PMError("У блоці є персональні дані (" + ", ".join(problems) + "). Виправ квест чи доказ і спробуй ще раз.")
+    old = target.read_text(encoding="utf-8")
+    try:
+        new = pm_growth.place_block(old, block)
+    except ValueError as e:
+        raise PMError(str(e) + " Виправ маркери у файлі вручну, я їх не чіпаю.")
+    code = hashlib.sha256((old + "\0" + new).encode("utf-8")).hexdigest()[:12]
+    return {"block": block, "old": old, "new": new, "code": code,
+            "diff": pm_growth.diff(old, new, target.name), "changed": old != new}
+
+
+def cmd_growth_show(store: Store, args) -> dict:
+    """The block alone, for a 1-1 agenda or to read before any write. Writes nothing."""
+    store.require()
+    import pm_growth
+    return {"contract": pm_growth.CONTRACT, "block": pm_growth.build_block(growth_data(store))}
+
+
+def cmd_growth_plan(store: Store, args) -> dict:
+    """What a write would change in the profile. Writes nothing; the code confirms exactly this change."""
+    store.require()
+    target = growth_target(store, args.target)
+    plan = growth_plan(store, target)
+    if not plan["changed"]:
+        return {"status": "unchanged", "target": str(target), "message": "У профілі вже той самий блок. Записувати нічого."}
+    return {"status": "planned", "target": str(target), "diff": plan["diff"], "confirm": plan["code"],
+            "message": "Покажи ці зміни користувачу. Записати можна лише після його «так»: "
+                       f"`pm.py growth-write --target <файл> --confirm {plan['code']}`."}
+
+
+def cmd_growth_write(store: Store, args) -> dict:
+    store.require()
+    target = growth_target(store, args.target)
+    plan = growth_plan(store, target)
+    if not plan["changed"]:
+        return {"status": "unchanged", "target": str(target)}
+    if args.confirm != plan["code"]:
+        return {"status": "refused", "target": str(target), "diff": plan["diff"], "confirm": plan["code"],
+                "message": "Файл або твої дані змінилися після показу змін. Покажи нові зміни і спитай ще раз."}
+    stamp = now().strftime("%Y%m%d-%H%M%S")
+    backup_rel = Path("growth", "backups", f"{stamp}-{target.name}")
+    after_sha = hashlib.sha256(plan["new"].encode("utf-8")).hexdigest()
+    state = {"target": str(target), "contract": "growth/v1", "last_write": {
+        "at": now().isoformat(), "backup": str(backup_rel), "after_sha": after_sha, "undone": False}}
+    with store.tx("growth.write", str(target)) as tx:
+        tx.write(store.root / backup_rel, plan["old"])
+        tx.write_json(store.p("growth", "state.json"), state)
+    tmp = target.with_name(target.name + ".pm-tmp")
+    tmp.write_text(plan["new"], encoding="utf-8")
+    tmp.replace(target)
+    return {"status": "written", "target": str(target), "backup": str(store.root / backup_rel),
+            "message": "Блок записано. Повернути файл, як був: `pm.py growth-undo`."}
+
+
+def cmd_growth_undo(store: Store, args) -> dict:
+    """Put the profile back as it was before the last write, if nobody changed it since."""
+    store.require()
+    state = read_json(store.p("growth", "state.json"), {}) or {}
+    last = state.get("last_write")
+    if not last or last.get("undone"):
+        raise PMError("Немає запису блоку growth, який можна скасувати.")
+    target = Path(state["target"])
+    current = target.read_text(encoding="utf-8") if target.exists() else None
+    if current is None or hashlib.sha256(current.encode("utf-8")).hexdigest() != last["after_sha"]:
+        raise PMError("Профіль змінився після запису блоку, тож повертати весь файл не буду, щоб не стерти нове. "
+                      "Прибрати лише блок: `pm.py growth-remove`.")
+    before = store.p(last["backup"]).read_text(encoding="utf-8")
+    last["undone"] = True
+    with store.tx("growth.undo", str(target)) as tx:
+        tx.write_json(store.p("growth", "state.json"), state)
+    tmp = target.with_name(target.name + ".pm-tmp")
+    tmp.write_text(before, encoding="utf-8")
+    tmp.replace(target)
+    return {"status": "restored", "target": str(target)}
+
+
+def cmd_growth_remove(store: Store, args) -> dict:
+    """Take the block out of the profile. Like a write, only with the code of the shown change."""
+    store.require()
+    import pm_growth
+    target = growth_target(store, args.target)
+    old = target.read_text(encoding="utf-8")
+    try:
+        new = pm_growth.remove_block(old)
+    except ValueError as e:
+        raise PMError(str(e))
+    if new == old:
+        return {"status": "absent", "target": str(target)}
+    code = hashlib.sha256((old + "\0" + new).encode("utf-8")).hexdigest()[:12]
+    if args.confirm != code:
+        return {"status": "planned", "target": str(target), "diff": pm_growth.diff(old, new, target.name),
+                "confirm": code, "message": f"Після «так»: `pm.py growth-remove --confirm {code}`."}
+    stamp = now().strftime("%Y%m%d-%H%M%S")
+    with store.tx("growth.remove", str(target)) as tx:
+        tx.write(store.p("growth", "backups", f"{stamp}-{target.name}"), old)
+    tmp = target.with_name(target.name + ".pm-tmp")
+    tmp.write_text(new, encoding="utf-8")
+    tmp.replace(target)
+    return {"status": "removed", "target": str(target)}
+
+
 # -------- journal
 
 def cmd_journal(store: Store, args) -> dict:
@@ -1881,6 +2046,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edit", help="JSON з виправленнями")
     p = add("observe-delete", cmd_observe_delete)
     p.add_argument("id")
+    p = add("growth-show", cmd_growth_show)
+    for name, fn in (("growth-plan", cmd_growth_plan), ("growth-write", cmd_growth_write), ("growth-remove", cmd_growth_remove)):
+        p = add(name, fn)
+        p.add_argument("--target", help="файл твого профілю Grow PM (local-context.md)")
+        if name != "growth-plan":
+            p.add_argument("--confirm", help="код показаних змін з growth-plan")
+    add("growth-undo", cmd_growth_undo)
     p = add("journal", cmd_journal)
     p.add_argument("--limit", type=int, default=20)
     p = add("undo", cmd_undo)

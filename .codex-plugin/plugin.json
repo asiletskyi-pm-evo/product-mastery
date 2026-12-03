@@ -1,10 +1,11 @@
 {
   "name": "product-mastery",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Самооцінка й розвиток продуктового менеджера: діагностика, сезон на пів року, докази з реальної роботи, чесний висновок і пакет доказів.",
   "author": {
     "name": "Andrii Siletskyi"
   },
+  "license": "MIT",
   "homepage": "https://github.com/asiletskyi-pm-evo/product-mastery",
   "repository": "https://github.com/asiletskyi-pm-evo/product-mastery",
   "keywords": ["product management", "PM", "career growth", "self-assessment", "skills"],

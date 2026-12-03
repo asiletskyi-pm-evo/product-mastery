@@ -1482,7 +1482,14 @@ def cmd_notebooklm_pack(store: Store, args) -> dict:
             "note": "Набір лише у твоєму сховищі. Завантажуєш його в NotebookLM сам; плагін нічого не надсилає."}
 
 
-# -------- observe: one source in this stage, the user's local context file
+# -------- observe: the user's local context file and, each with its own consent, Grow PM data (read only)
+
+SOURCE_KINDS = {
+    "local-context": "Локальний контекст (файл)",
+    "grow-decisions": "Журнал рішень Grow PM (тека)",
+    "grow-experiments": "Реєстр експериментів Grow PM (файл)",
+    "grow-team": "Ритм роботи з командою з профілів Grow PM (тека, лише суми)",
+}
 
 def sources_file(store: Store) -> Path:
     return store.p("observe", "sources.json")
@@ -1504,19 +1511,36 @@ def section_hashes(text: str) -> dict[str, str]:
 
 def cmd_observe_connect(store: Store, args) -> dict:
     store.require()
+    kind = args.kind
     path = Path(args.path).expanduser().resolve()
-    if not path.is_file():
+    want_dir = kind in ("grow-decisions", "grow-team")
+    if want_dir and not path.is_dir():
+        raise PMError(f"Для джерела «{SOURCE_KINDS[kind]}» потрібна тека: {path}")
+    if not want_dir and not path.is_file():
         raise PMError(f"Файл не знайдено: {path}")
-    if store.root.resolve() in path.parents:
+    if store.root.resolve() == path or store.root.resolve() in path.parents:
         raise PMError("Джерело не може лежати всередині сховища плагіна.")
     data = read_json(sources_file(store), {"sources": {}})
-    data["sources"]["local-context"] = {
-        "kind": "local-context", "path": str(path), "mode": args.mode, "consent": True,
-        "consented_at": now().isoformat(), "last_sync": None, "last_sections": {},
-    }
-    with store.tx("observe.connect", "local-context") as tx:
+    src = {"kind": kind, "path": str(path), "mode": args.mode, "consent": True,
+           "consented_at": now().isoformat(), "last_sync": None, "last_sections": {}}
+    if kind == "grow-decisions":
+        src["me"] = [x.strip().lower() for x in (args.me or "").split(",") if x.strip()]
+    data["sources"][kind] = src
+    with store.tx("observe.connect", kind) as tx:
         tx.write_json(sources_file(store), data)
-    return {"status": "connected", "source": data["sources"]["local-context"]}
+    shown = {k: v for k, v in src.items() if k != "me"}
+    if kind == "grow-decisions":
+        shown["me_set"] = bool(src["me"])
+    return {"status": "connected", "source": shown}
+
+
+def cmd_observe_list(store: Store, args) -> dict:
+    store.require()
+    data = read_json(sources_file(store), {"sources": {}})
+    rows = [{"source": sid, "kind": s.get("kind", "local-context"), "name": SOURCE_KINDS.get(s.get("kind", "local-context")),
+             "path": s["path"], "mode": s.get("mode"), "consent": s.get("consent"), "last_sync": s.get("last_sync")}
+            for sid, s in data["sources"].items()]
+    return {"count": len(rows), "sources": rows, "available": SOURCE_KINDS}
 
 
 def cmd_observe_revoke(store: Store, args) -> dict:
@@ -1546,13 +1570,68 @@ def cmd_observe_due(store: Store, args) -> dict:
     return {"due": bool(due), "sources": due}
 
 
+def changed_items(src: dict, items: dict[str, dict]) -> tuple[list[str], bool, dict]:
+    """Which items changed since the last sync, and whether the source suddenly lost many of them."""
+    hashes = {k: hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+              for k, v in items.items()}
+    previous = src.get("last_sections") or {}
+    guard = bool(previous) and len(hashes) < len(previous) * 0.5
+    return [k for k, h in hashes.items() if previous.get(k) != h], guard, hashes
+
+
+def scan_grow(store: Store, data: dict, sid: str, src: dict, args) -> dict:
+    import pm_signals  # local module next to this script
+    path = Path(src["path"])
+    if not path.exists():
+        return {"status": "unavailable", "source": sid,
+                "message": f"Джерело недоступне: {path}. Пропускаю, робота триває."}
+    as_of = today()
+    if src["kind"] == "grow-decisions":
+        items = {}
+        for f in sorted(path.rglob("*.md")):
+            if f.name.startswith(("_", ".")):
+                continue
+            facts = pm_signals.decision_facts(f.read_text(encoding="utf-8", errors="replace"), f.name, src.get("me") or [])
+            if facts:
+                items[f.name] = facts
+        note = ("Факти гігієни твоїх рішень: альтернативи, оборотність, дата перегляду, базова частота, впевненість. "
+                "Імен немає, лише кількість учасників.")
+    elif src["kind"] == "grow-experiments":
+        reg = pm_signals.experiments_from_registry(path.read_text(encoding="utf-8", errors="replace"))
+        items = {e["id"]: pm_signals.experiment_facts(e, now().date()) for e in reg}
+        as_of = dt.datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+        note = "Факти твоїх експериментів: прогноз до старту, висновок, рішення, затримки."
+    else:
+        profiles = [f.read_text(encoding="utf-8", errors="replace") for f in sorted(path.glob("*.md"))
+                    if not f.name.startswith(("_", "."))]
+        items = {"team": pm_signals.team_rhythm(profiles, now().date())}
+        note = ("Лише суми по команді: ритм 1-1 і делегування. Жодних імен, оцінок чи рядка на людину. "
+                "Це поведінка самого менеджера, а не оцінка людей.")
+    changed, guard, hashes = changed_items(src, items)
+    result = {"status": "ok", "source": sid, "kind": src["kind"], "as_of": as_of, "note": note,
+              "items_total": len(items), "changed": changed, "items": [items[k] for k in changed],
+              "mass_removal_guard": guard}
+    if guard:
+        result["message"] = (f"У джерелі стало помітно менше записів ({len(hashes)} замість {len(src.get('last_sections') or {})}). "
+                             "Нічого не видаляю: спитай користувача, що сталося.")
+    if not args.dry_run and not guard:
+        src["last_sync"] = now().isoformat()
+        src["last_sections"] = hashes
+        with store.tx("observe.scan", sid) as tx:
+            tx.write_json(sources_file(store), data)
+    return result
+
+
 def cmd_observe_scan(store: Store, args) -> dict:
-    """Read the connected file (read only) and return the sections that changed since the last sync."""
+    """Read a connected source (read only) and return what changed since the last sync."""
     store.require()
     data = read_json(sources_file(store), {"sources": {}})
-    src = data["sources"].get("local-context")
+    sid = args.source
+    src = data["sources"].get(sid)
     if not src or not src.get("consent"):
-        raise PMError("Локальний контекст не підключено або згоду відкликано.")
+        raise PMError(f"Джерело {sid} не підключено або згоду відкликано.")
+    if src.get("kind", "local-context") != "local-context":
+        return scan_grow(store, data, sid, src, args)
     path = Path(src["path"])
     if not path.is_file():
         return {"status": "unavailable", "message": f"Джерело недоступне: {path}. Пропускаю, робота триває."}
@@ -1783,11 +1862,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--material", help="id матеріалів через кому")
     p = add("observe-connect", cmd_observe_connect)
     p.add_argument("--path", required=True)
+    p.add_argument("--kind", choices=list(SOURCE_KINDS), default="local-context")
+    p.add_argument("--me", help="як тебе записано в журналі рішень (імʼя чи адреса), через кому")
     p.add_argument("--mode", choices=["on-demand", "daily"], default="on-demand")
+    add("observe-list", cmd_observe_list)
     p = add("observe-revoke", cmd_observe_revoke)
     p.add_argument("--source", default="local-context")
     add("observe-due", cmd_observe_due)
     p = add("observe-scan", cmd_observe_scan)
+    p.add_argument("--source", default="local-context", choices=list(SOURCE_KINDS))
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-chars", type=int, default=4000)
     p = add("observe-add", cmd_observe_add)

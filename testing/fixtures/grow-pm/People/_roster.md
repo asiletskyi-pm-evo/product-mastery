@@ -1,0 +1,1 @@
+- [[People/vyhadana-osoba-odyn]] — Аналітик

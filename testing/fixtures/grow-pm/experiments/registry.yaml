@@ -1,0 +1,26 @@
+schema_version: 1.0.0
+experiments:
+  - id: exp-cart-button-20261001
+    title: "Кнопка в кошику"
+    status: running
+    platforms: [web, ios]
+    start_date: 2026-10-05
+    planned_end: 2026-10-26
+    prediction: {by: Вигадана Особа Один, date: 2026-10-04, text: "+2% до конверсії"}
+    readout_signoff: null
+    commitment: "Вигадана Особа Два погодилась на розкатку"
+    history:
+      - {date: 2026-10-05, from: specced, to: running, note: "старт"}
+  - id: exp-search-20260901
+    title: Підказки в пошуку
+    status: decided
+    spec_ref: "специфікація в трекері"
+    start_date: 2026-09-01
+    planned_end: 2026-09-22
+    verdict: winner
+    decision: rollout
+    decision_ref: "[[Decisions/2026-09-25-search]]"
+    readout_signoff:
+      by: Вигадана Особа Три
+      date: 2026-09-24
+    history: []

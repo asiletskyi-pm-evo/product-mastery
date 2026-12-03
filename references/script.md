@@ -45,8 +45,8 @@ python3 "<корінь>/scripts/pm.py" <команда> [параметри]
 | `cards-add --file` / `cards-due [--skill]` / `cards-review <id> --result again\|hard\|good` | картки з інтервальним повторенням |
 | `coach-log --file` / `coach-history [--skill]` | запис тренування (може закрити вправу, рефлексію чи знання) / історія |
 | `notebooklm-pack --skill [--material]` | тека для ручного завантаження в NotebookLM, нічого не надсилає |
-| `observe-connect --path --mode` / `observe-revoke` | підключити локальний контекст / відкликати згоду |
-| `observe-due` / `observe-scan` | чи пора щоденна синхронізація / прочитати зміни |
+| `observe-connect --kind --path --mode [--me]` / `observe-list` / `observe-revoke --source` | підключити джерело (локальний контекст, рішення, експерименти чи ритм команди Grow PM) / список / відкликати згоду |
+| `observe-due` / `observe-scan --source` | які джерела пора синхронізувати / прочитати зміни одного джерела |
 | `observe-add --file` / `observe-review` / `observe-accept <id>` / `observe-delete <id>` | виписки на перегляд |
 | `journal` / `undo [--id]` / `backup` | журнал змін, скасування, резервна копія |
 

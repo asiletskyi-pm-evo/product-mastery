@@ -469,3 +469,91 @@ class TestLearning(Base):
         text = "".join(p.read_text(encoding="utf-8") for p in folder.iterdir())
         self.assertNotIn(PERSONA["evidence"][0]["situation"][:30], text)
         self.assertIn("Вигадана книга про експерименти", text)
+
+
+GROW = FIX / "grow-pm"
+
+
+class TestGrowSignals(Base):
+    """Stage 0.4: Grow PM data, read only, one consent per source, facts about the user, never about other people."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_each_source_needs_its_own_consent(self):
+        self.assertEqual(self.pm("observe-scan", "--source", "grow-decisions", ok=False)["status"], "error")
+        r = self.pm("observe-connect", "--kind", "grow-decisions", "--path", str(GROW / "Decisions"), "--me", "Олена")
+        self.assertTrue(r["source"]["me_set"])
+        self.assertNotIn("me", r["source"])
+        self.assertEqual(self.pm("observe-scan", "--source", "grow-experiments", ok=False)["status"], "error")
+        kinds = {s["kind"] for s in self.pm("observe-list")["sources"]}
+        self.assertEqual(kinds, {"grow-decisions"})
+        bad = self.pm("observe-connect", "--kind", "grow-team", "--path", str(GROW / "experiments" / "registry.yaml"), ok=False)
+        self.assertIn("тека", bad["message"])
+
+    def test_decisions_only_mine_and_without_names(self):
+        self.pm("observe-connect", "--kind", "grow-decisions", "--path", str(GROW / "Decisions"), "--me", "олена")
+        r = self.pm("observe-scan", "--source", "grow-decisions")
+        self.assertEqual(r["items_total"], 1)
+        facts = r["items"][0]
+        self.assertEqual((facts["alternatives_considered"], facts["rejected_alternatives_with_reason"]), (3, 2))
+        self.assertTrue(facts["has_base_rate"] and facts["has_confidence_line"] and facts["has_dissent_recorded"])
+        self.assertEqual(facts["decided_by_count"], 2)
+        self.assertNotIn("Вигадана Особа", json.dumps(r, ensure_ascii=False))
+        self.assertEqual(self.pm("observe-scan", "--source", "grow-decisions")["changed"], [])
+
+    def test_experiments_facts(self):
+        self.pm("observe-connect", "--kind", "grow-experiments", "--path", str(GROW / "experiments" / "registry.yaml"))
+        r = self.pm("observe-scan", "--source", "grow-experiments")
+        items = {i["id"]: i for i in r["items"]}
+        cart, search = items["exp-cart-button-20261001"], items["exp-search-20260901"]
+        self.assertTrue(cart["prediction_before_start"])
+        self.assertEqual(cart["overdue_days"], 32)
+        self.assertTrue(search["readout_signed_off"] and search["has_decision_record"])
+        self.assertNotIn("Вигадана Особа", json.dumps(r, ensure_ascii=False))
+
+    def test_team_rhythm_is_a_sum_without_people(self):
+        self.pm("observe-connect", "--kind", "grow-team", "--path", str(GROW / "People"))
+        r = self.pm("observe-scan", "--source", "grow-team")
+        team = r["items"][0]
+        self.assertEqual(team["people"], 2)
+        self.assertEqual((team["one_on_one"]["on_time"], team["one_on_one"]["overdue"]), (1, 1))
+        self.assertEqual(team["one_on_one"]["held_last_90_days"], 2)
+        self.assertEqual((team["delegation"]["zones"], team["delegation"]["below_target"]), (2, 2))
+        text = json.dumps(r, ensure_ascii=False)
+        for leaked in ("Вигадана", "Аналітик", "D3", "лідера", "звіти A/B"):
+            self.assertNotIn(leaked, text)
+
+    def test_mass_removal_guard_and_unavailable(self):
+        folder = self.tmp / "Decisions"
+        shutil.copytree(GROW / "Decisions", folder)
+        for i in range(3):
+            (folder / f"extra-{i}.md").write_text(f"---\ntype: decision\ntitle: Вигадане рішення {i}\ndate: 2026-11-0{i + 1}\n---\n",
+                                                  encoding="utf-8")
+        self.pm("observe-connect", "--kind", "grow-decisions", "--path", str(folder))
+        self.assertEqual(self.pm("observe-scan", "--source", "grow-decisions")["items_total"], 5)
+        for f in folder.glob("extra-*.md"):
+            f.unlink()
+        r = self.pm("observe-scan", "--source", "grow-decisions")
+        self.assertTrue(r["mass_removal_guard"])
+        shutil.rmtree(folder)
+        self.assertEqual(self.pm("observe-scan", "--source", "grow-decisions")["status"], "unavailable")
+
+    def test_extract_from_grow_goes_to_review(self):
+        self.pm("observe-connect", "--kind", "grow-decisions", "--path", str(GROW / "Decisions"))
+        self.pm("observe-scan", "--source", "grow-decisions")
+        r = self.pm("observe-add", stdin={"extracts": [{
+            "skill": "prioritization", "level": 3, "source": "grow-decisions", "as_of": "2026-11-10", "date": "2026-11-10",
+            "situation": "Рішення прибрати старий крок оплати", "action": "Записав три варіанти й причини відмови, дату перегляду",
+            "result": "Рішення з базовою частотою і умовою перегляду", "context": "оплата"}]})
+        self.assertEqual(r["status"], "pending")
+        pending = self.pm("observe-review")["extracts"][0]
+        self.assertEqual((pending["source"], pending["kind"]), ("grow-decisions", "artifact"))
+
+    def test_yaml_reader(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import pm_signals
+        data = pm_signals.yaml_load("a: 1\nb: [x, 'y z']\nc:\n  - {k: v, n: 2}\n  - plain\nd: |\n  line one\n  line two\ne: ~  # comment\n")
+        self.assertEqual(data, {"a": 1, "b": ["x", "y z"], "c": [{"k": "v", "n": 2}, "plain"], "d": "line one\nline two", "e": None})
+        self.assertEqual(pm_signals.frontmatter("no frontmatter")[0], {})

@@ -662,3 +662,118 @@ class TestGrowthContract(Base):
         self.pm("init")
         block = self.pm("growth-show")["block"]
         self.assertIn("- **Сезон:** не почато", block)
+
+
+SRC = FIX / "sources"
+
+
+class TestMoreSources(Base):
+    """Stage 0.6: meetings, 360, tracker export and connector sources. One consent each, only the user's own behaviour."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_each_new_source_needs_its_own_consent(self):
+        for kind in ("meetings", "feedback-360", "tracker-csv", "mail-connector"):
+            self.assertEqual(self.pm("observe-scan", "--source", kind, ok=False)["status"], "error")
+        self.pm("observe-connect", "--kind", "feedback-360", "--path", str(SRC / "feedback-360.md"))
+        self.assertEqual({s["kind"] for s in self.pm("observe-list")["sources"]}, {"feedback-360"})
+        self.pm("observe-revoke", "--source", "feedback-360")
+        self.assertEqual(self.pm("observe-scan", "--source", "feedback-360", ok=False)["status"], "error")
+
+    def test_meetings_and_tracker_need_me(self):
+        r = self.pm("observe-connect", "--kind", "meetings", "--path", str(SRC / "meetings"), ok=False)
+        self.assertIn("--me", r["message"])
+        r = self.pm("observe-connect", "--kind", "tracker-csv", "--path", str(SRC / "tracker.csv"), ok=False)
+        self.assertIn("--me", r["message"])
+        bad = self.pm("observe-connect", "--kind", "tracker-csv", "--path", str(SRC / "feedback-360.md"), "--me", "Олена", ok=False)
+        self.assertIn("CSV", bad["message"])
+
+    def test_meetings_return_only_my_lines(self):
+        self.pm("observe-connect", "--kind", "meetings", "--path", str(SRC / "meetings"), "--me", "Олена")
+        r = self.pm("observe-scan", "--source", "meetings")
+        items = {i["key"]: i for i in r["items"]}
+        plan = items["2026-11-12-planning.md"]
+        self.assertEqual((plan["format"], plan["my_turns"], plan["others_turns"], plan["participants"]), ("transcript", 3, 3, 3))
+        self.assertEqual(plan["date"], "2026-11-12")
+        text = json.dumps(r, ensure_ascii=False)
+        for other in ("Іван", "Іване", "Марта", "Марто", "Вигадан", "Пропоную взяти всі три", "Я можу допомогти"):
+            self.assertNotIn(other, text)
+        self.assertIn("[учасник], підготуєш оцінку", text)
+        retro = items["2026-11-20-retro.txt"]
+        self.assertEqual((retro["my_questions"], retro["date"]), (1, "2026-11-20"))
+        self.assertEqual(items["notes-onboarding.md"]["format"], "notes")
+        self.assertEqual(self.pm("observe-scan", "--source", "meetings")["changed"], [])
+
+    def test_meeting_where_i_did_not_speak_returns_nothing_said(self):
+        folder = self.tmp / "m"
+        folder.mkdir()
+        (folder / "sync.md").write_text("Іван: перше\nМарта: друге\nІван: третє\n", encoding="utf-8")
+        self.pm("observe-connect", "--kind", "meetings", "--path", str(folder), "--me", "Олена")
+        item = self.pm("observe-scan", "--source", "meetings")["items"][0]
+        self.assertFalse(item["me_found"])
+        self.assertEqual(item["my_lines"], [])
+        self.assertNotIn("перше", json.dumps(item, ensure_ascii=False))
+
+    def test_360_has_roles_not_authors_and_no_contacts(self):
+        mail = "someone" + "@" + "example.org"
+        f = self.tmp / "360.csv"
+        f.write_text("Позначка часу,Email,Роль,Що продовжувати,Що змінити\n"
+                     f"2026-11-20,{mail},керівник,Чіткі критерії,Пише {mail} і @vyhadanyi замість зустрічі\n", encoding="utf-8")
+        self.pm("observe-connect", "--kind", "feedback-360", "--path", str(f))
+        r = self.pm("observe-scan", "--source", "feedback-360")
+        block = r["items"][0]["blocks"][0]
+        self.assertEqual(block["role"], "керівник")
+        text = json.dumps(r, ensure_ascii=False)
+        self.assertNotIn(mail, text)
+        self.assertNotIn("@vyhadanyi", text)
+        self.assertNotIn("2026-11-20,", text)
+        self.pm("observe-connect", "--kind", "feedback-360", "--path", str(SRC / "feedback-360.md"))
+        r = self.pm("observe-scan", "--source", "feedback-360")
+        item = r["items"][0]
+        self.assertEqual(item["respondents"], 2)
+        self.assertEqual([b["role"] for b in item["blocks"]], ["керівник", "розробник команди"])
+        self.assertNotIn("Вигадана Особа", json.dumps(r, ensure_ascii=False))
+
+    def test_tracker_only_my_tasks(self):
+        self.pm("observe-connect", "--kind", "tracker-csv", "--path", str(SRC / "tracker.csv"), "--me", "олена")
+        r = self.pm("observe-scan", "--source", "tracker-csv")
+        self.assertEqual(r["my_tasks_total"], 4)
+        items = {i["key"]: i for i in r["items"]}
+        oct_ = items["2026-10"]
+        self.assertEqual((oct_["done"], oct_["on_time"], oct_["late"], oct_["carried_over_sprints"]), (2, 1, 1, 1))
+        self.assertEqual((items["open"]["open"], items["open"]["overdue"]), (1, 1))
+        self.assertNotIn("Чужа задача", json.dumps(r, ensure_ascii=False))
+
+    def test_tracker_without_needed_columns(self):
+        f = self.tmp / "t.csv"
+        f.write_text("Key,Summary\nX-1,щось\n", encoding="utf-8")
+        self.pm("observe-connect", "--kind", "tracker-csv", "--path", str(f), "--me", "олена")
+        r = self.pm("observe-scan", "--source", "tracker-csv")
+        self.assertEqual(r["status"], "columns-missing")
+        self.assertIn("assignee", r["missing"])
+
+    def test_connector_source_gives_rules_and_remembers_only_hashes(self):
+        r = self.pm("observe-connect", "--kind", "mail-connector", "--connector", "пошта", "--me", "Олена")
+        self.assertIsNone(r["source"]["path"])
+        scan = self.pm("observe-scan", "--source", "mail-connector")
+        self.assertEqual(scan["status"], "agent-fetch")
+        self.assertTrue(any("надіслав сам користувач" in rule for rule in scan["rules"]))
+        self.pm("observe-seen", "--source", "mail-connector", "--items", "msg-a,msg-b", "--mark")
+        r = self.pm("observe-seen", "--source", "mail-connector", "--items", "msg-b,msg-c")
+        self.assertEqual((r["new"], r["already"]), (["msg-c"], ["msg-b"]))
+        stored = (self.home / "observe" / "sources.json").read_text(encoding="utf-8")
+        self.assertNotIn("msg-a", stored)
+        self.assertEqual(self.pm("observe-scan", "--source", "mail-connector")["since"], "2026-11-27")
+
+    def test_extract_kind_follows_the_source(self):
+        ex = {"skill": PERSONA["focus"].split(",")[0], "level": 3, "situation": "с", "action": "д", "result": "р",
+              "date": "2026-11-10", "source": "meetings", "kind": "observation"}
+        r = self.pm("observe-add", stdin={"extracts": [ex]}, ok=False)
+        self.assertIn("зовнішнім", r["message"])
+        ok = self.pm("observe-add", stdin={"extracts": [dict(ex, source="feedback-360", kind="review360")]})
+        self.assertEqual(ok["status"], "pending")
+        self.assertEqual(self.pm("observe-review")["extracts"][0]["kind"], "review360")
+        bad = self.pm("observe-add", stdin={"extracts": [dict(ex, source="feedback-360", kind="artifact")]}, ok=False)
+        self.assertEqual(bad["status"], "error")

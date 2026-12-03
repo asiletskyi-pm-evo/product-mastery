@@ -1,6 +1,6 @@
 #!/bin/bash
 # Seeds a fictional user's store for one eval case. Runs in the case's empty workspace with a temporary HOME.
-# Usage: seed.sh <persona|self-only|season-only|none> [grow-profile] [grow-decisions]
+# Usage: seed.sh <persona|self-only|season-only|none> [grow-profile] [grow-decisions] [meetings]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PM="python3 $ROOT/scripts/pm.py"
@@ -35,5 +35,6 @@ for extra in "$@"; do
   case "$extra" in
     grow-profile) cp "$FIX/grow-pm/local-context.md" ./local-context.md ;;
     grow-decisions) mkdir -p Decisions && cp "$FIX"/grow-pm/Decisions/*.md Decisions/ ;;
+    meetings) mkdir -p meetings && cp "$FIX"/sources/meetings/* meetings/ ;;
   esac
 done

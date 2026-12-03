@@ -56,4 +56,4 @@ python3 -m unittest discover -s testing -p "test_*.py"
 
 ## Ліцензія
 
-[Apache-2.0](LICENSE).
+[MIT](LICENSE).

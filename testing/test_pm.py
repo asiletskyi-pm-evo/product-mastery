@@ -557,3 +557,108 @@ class TestGrowSignals(Base):
         data = pm_signals.yaml_load("a: 1\nb: [x, 'y z']\nc:\n  - {k: v, n: 2}\n  - plain\nd: |\n  line one\n  line two\ne: ~  # comment\n")
         self.assertEqual(data, {"a": 1, "b": ["x", "y z"], "c": [{"k": "v", "n": 2}, "plain"], "d": "line one\nline two", "e": None})
         self.assertEqual(pm_signals.frontmatter("no frontmatter")[0], {})
+
+
+class TestGrowthContract(Base):
+    """Stage 0.5: the growth/v1 block in the user's own Grow PM profile, only with the code of the shown change."""
+
+    def setUp(self):
+        super().setUp()
+        self.profile = self.tmp / "grow" / "local-context.md"
+        self.profile.parent.mkdir(parents=True)
+        shutil.copy(FIX / "grow-pm" / "local-context.md", self.profile)
+        self.original = self.profile.read_text(encoding="utf-8")
+
+    def prepared(self):
+        self.start()
+        self.add(PERSONA["evidence"][0])
+        self.pm("quest-add", stdin={"template": "experiments-stop-rule", "work": "Тест кнопки в кошику", "due": "2026-11-20"})
+
+    def test_show_writes_nothing_and_has_contract(self):
+        self.prepared()
+        r = self.pm("growth-show")
+        self.assertEqual(r["contract"], "growth/v1")
+        block = r["block"]
+        self.assertTrue(block.startswith("<!-- generated:begin id=growth v=1 -->"))
+        self.assertTrue(block.rstrip().endswith("<!-- generated:end id=growth -->"))
+        for part in ("- **Контракт:** growth/v1", "- **Станом на:** 2026-11-27", "#### Фокус-навички",
+                     "#### Для 1-1", "#### Кандидати в цілі", "Middle PM → Senior PM", "строк минув 2026-11-20", "Що підтвердити: Експерименти"):
+            self.assertIn(part, block)
+        self.assertNotIn("Тест кнопки в кошику", block)  # the work field stays in the store
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original)
+
+    def test_plan_then_write_only_with_code(self):
+        self.prepared()
+        plan = self.pm("growth-plan", "--target", str(self.profile))
+        self.assertEqual(plan["status"], "planned")
+        self.assertIn("+<!-- generated:begin id=growth v=1 -->", plan["diff"])
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original)
+        r = self.pm("growth-write", "--target", str(self.profile), "--confirm", "wrong-code")
+        self.assertEqual(r["status"], "refused")
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original)
+        r = self.pm("growth-write", "--target", str(self.profile), "--confirm", plan["confirm"])
+        self.assertEqual(r["status"], "written")
+        text = self.profile.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(self.original))  # the user's own text is untouched
+        self.assertEqual(text.count("generated:begin id=growth"), 1)
+        # the same data again: nothing to write; the target is remembered
+        self.assertEqual(self.pm("growth-plan")["status"], "unchanged")
+
+    def test_rewrite_replaces_block_and_keeps_notes_around(self):
+        self.prepared()
+        plan = self.pm("growth-plan", "--target", str(self.profile))
+        self.pm("growth-write", "--target", str(self.profile), "--confirm", plan["confirm"])
+        with self.profile.open("a", encoding="utf-8") as f:
+            f.write("\n## Після блоку\nМоя нотатка.\n")
+        self.env["PM_NOW"] = "2026-11-28T10:00:00"
+        plan = self.pm("growth-plan")
+        self.assertIn("-- **Станом на:** 2026-11-27", plan["diff"])
+        self.pm("growth-write", "--confirm", plan["confirm"])
+        text = self.profile.read_text(encoding="utf-8")
+        self.assertEqual(text.count("generated:begin id=growth"), 1)
+        self.assertIn("Станом на:** 2026-11-28", text)
+        self.assertTrue(text.rstrip().endswith("Моя нотатка."))
+
+    def test_data_changed_after_plan_is_refused(self):
+        self.prepared()
+        plan = self.pm("growth-plan", "--target", str(self.profile))
+        self.add(dict(PERSONA["evidence"][0], context="інший контекст", date="2026-11-21"))
+        r = self.pm("growth-write", "--target", str(self.profile), "--confirm", plan["confirm"])
+        self.assertEqual(r["status"], "refused")
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original)
+
+    def test_undo_and_remove(self):
+        self.prepared()
+        plan = self.pm("growth-plan", "--target", str(self.profile))
+        self.pm("growth-write", "--target", str(self.profile), "--confirm", plan["confirm"])
+        self.assertEqual(self.pm("growth-undo")["status"], "restored")
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original)
+        self.assertEqual(self.pm("growth-undo", ok=False)["status"], "error")
+        plan = self.pm("growth-plan")
+        self.pm("growth-write", "--confirm", plan["confirm"])
+        with self.profile.open("a", encoding="utf-8") as f:
+            f.write("Новий рядок.\n")
+        r = self.pm("growth-undo", ok=False)
+        self.assertIn("growth-remove", r["message"])
+        r = self.pm("growth-remove")
+        self.assertEqual(r["status"], "planned")
+        self.assertEqual(self.pm("growth-remove", "--confirm", r["confirm"])["status"], "removed")
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), self.original + "Новий рядок.\n")
+
+    def test_target_checks(self):
+        self.prepared()
+        r = self.pm("growth-plan", "--target", str(self.tmp / "nope.md"), ok=False)
+        self.assertIn("немає", r["message"])
+        inside = self.home / "profile-copy.md"
+        inside.write_text("x\n", encoding="utf-8")
+        r = self.pm("growth-plan", "--target", str(inside), ok=False)
+        self.assertIn("сховища", r["message"])
+        broken = self.tmp / "broken.md"
+        broken.write_text("<!-- generated:begin id=growth v=1 -->\nбез кінця\n", encoding="utf-8")
+        r = self.pm("growth-plan", "--target", str(broken), ok=False)
+        self.assertIn("пошкоджений", r["message"])
+
+    def test_without_season(self):
+        self.pm("init")
+        block = self.pm("growth-show")["block"]
+        self.assertIn("- **Сезон:** не почато", block)

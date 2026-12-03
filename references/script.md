@@ -41,6 +41,9 @@ python3 "<корінь>/scripts/pm.py" <команда> [параметри]
 | `quest-done <id> [--note]` / `quest-drop <id> [--reason]` | закрити вправу, рефлексію чи знання / зняти квест |
 | `badges` | значки сезону з прогресом (лише «Повна гра») |
 | `map-build` | карта прогресу HTML у сховищі (не в режимі «Мінімум») |
+| `growth-show` | блок growth/v1 без запису |
+| `growth-plan --target` / `growth-write --target --confirm` | зміни в профілі Grow PM і код підтвердження / запис лише з цим кодом (`references/growth-contract.md`) |
+| `growth-undo` / `growth-remove [--confirm]` | повернути профіль, як був до запису / прибрати блок |
 | `learn-save --file` / `learn-list [--skill] [--format]` | зберегти навчальний матеріал (візуальний — ще й HTML) / список матеріалів |
 | `cards-add --file` / `cards-due [--skill]` / `cards-review <id> --result again\|hard\|good` | картки з інтервальним повторенням |
 | `coach-log --file` / `coach-history [--skill]` | запис тренування (може закрити вправу, рефлексію чи знання) / історія |

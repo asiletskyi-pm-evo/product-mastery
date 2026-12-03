@@ -704,6 +704,7 @@ class TestMoreSources(Base):
         retro = items["2026-11-20-retro.txt"]
         self.assertEqual((retro["my_questions"], retro["date"]), (1, "2026-11-20"))
         self.assertEqual(items["notes-onboarding.md"]["format"], "notes")
+        self.assertEqual((plan["date_from"], items["notes-onboarding.md"]["date_from"]), ("meeting", "file-changed"))
         self.assertEqual(self.pm("observe-scan", "--source", "meetings")["changed"], [])
 
     def test_meeting_where_i_did_not_speak_returns_nothing_said(self):

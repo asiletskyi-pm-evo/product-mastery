@@ -117,12 +117,13 @@ def meeting_facts(text: str, file_name: str, me: list[str], fallback_date: str |
     if not title_raw:
         m = re.search(r"^#\s+(.+)$", body, re.M)
         title_raw = m.group(1).strip() if m else re.sub(r"\.\w+$", "", file_name)
-    date = str(fm.get("date"))[:10] if fm.get("date") else (_date_in(file_name) or _date_in(title_raw) or fallback_date)
+    found = str(fm.get("date"))[:10] if fm.get("date") else (_date_in(file_name) or _date_in(title_raw))
+    date, date_from = (found, "meeting") if found else (fallback_date, "file-changed")
     title = redact(title_raw, others)
     if len(turns) < 3 or len(speakers) < 2:
         lines = [redact(l.strip()) for l in body.splitlines() if l.strip() and not l.startswith("# ")]
         kept, cut = _clip(lines, max_chars)
-        return {"meeting": title, "date": date, "format": "notes", "notes": kept, "truncated": cut,
+        return {"meeting": title, "date": date, "date_from": date_from, "format": "notes", "notes": kept, "truncated": cut,
                 "note": "Власні нотатки користувача: імена інших людей заміни ролями."}
     mine = [t for s, t in turns if _is_me(s, me)]
     words = lambda xs: sum(len(x.split()) for x in xs)
@@ -131,6 +132,7 @@ def meeting_facts(text: str, file_name: str, me: list[str], fallback_date: str |
     return {
         "meeting": title,
         "date": date,
+        "date_from": date_from,
         "format": "transcript",
         "me_found": bool(mine),
         "participants": len(others) + (1 if mine else 0),

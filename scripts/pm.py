@@ -1489,7 +1489,28 @@ SOURCE_KINDS = {
     "grow-decisions": "Журнал рішень Grow PM (тека)",
     "grow-experiments": "Реєстр експериментів Grow PM (файл)",
     "grow-team": "Ритм роботи з командою з профілів Grow PM (тека, лише суми)",
+    "meetings": "Зустрічі: транскрипти чи власні нотатки (тека, лише твої репліки)",
+    "feedback-360": "Відгуки 360 (файл чи тека, без авторів)",
+    "tracker-csv": "Вивантаження трекера задач (CSV, лише твої задачі)",
+    "mail-connector": "Пошта через конектор (лише листи, які надіслав ти)",
+    "calendar-connector": "Календар через конектор (лише твої події, учасники числом)",
+    "meetings-connector": "Зустрічі через конектор (лише твої репліки)",
+    "tracker-connector": "Трекер задач через конектор (лише твої задачі)",
 }
+DIR_KINDS = {"grow-decisions", "grow-team", "meetings"}
+FILE_OR_DIR_KINDS = {"feedback-360"}
+NEED_ME = {"meetings", "tracker-csv"}
+ME_KINDS = {"grow-decisions", "meetings", "tracker-csv", "mail-connector", "meetings-connector", "tracker-connector"}
+TEXT_SUFFIXES = {".md", ".txt", ".markdown"}
+
+
+# Which evidence kind an extract from each source may have. Only a tracker and a 360 are external by nature.
+OBSERVE_KINDS = {"tracker-csv": ("tracker", "artifact"), "tracker-connector": ("tracker", "artifact"),
+                 "feedback-360": ("review360",)}
+
+
+def is_connector(kind: str) -> bool:
+    return kind.endswith("-connector")
 
 def sources_file(store: Store) -> Path:
     return store.p("observe", "sources.json")
@@ -1512,25 +1533,40 @@ def section_hashes(text: str) -> dict[str, str]:
 def cmd_observe_connect(store: Store, args) -> dict:
     store.require()
     kind = args.kind
-    path = Path(args.path).expanduser().resolve()
-    want_dir = kind in ("grow-decisions", "grow-team")
-    if want_dir and not path.is_dir():
-        raise PMError(f"Для джерела «{SOURCE_KINDS[kind]}» потрібна тека: {path}")
-    if not want_dir and not path.is_file():
-        raise PMError(f"Файл не знайдено: {path}")
-    if store.root.resolve() == path or store.root.resolve() in path.parents:
-        raise PMError("Джерело не може лежати всередині сховища плагіна.")
+    me = [x.strip().lower() for x in (args.me or "").split(",") if x.strip()]
+    if kind in NEED_ME and not me:
+        raise PMError(f"Для джерела «{SOURCE_KINDS[kind]}» потрібне --me: як тебе записано в джерелі. "
+                      "Без цього не відрізнити твої репліки чи задачі від чужих.")
+    if is_connector(kind):
+        path = None
+    else:
+        if not args.path:
+            raise PMError(f"Для джерела «{SOURCE_KINDS[kind]}» потрібен шлях (--path).")
+        path = Path(args.path).expanduser().resolve()
+        if kind in DIR_KINDS and not path.is_dir():
+            raise PMError(f"Для джерела «{SOURCE_KINDS[kind]}» потрібна тека: {path}")
+        if kind in FILE_OR_DIR_KINDS and not path.exists():
+            raise PMError(f"Шлях не знайдено: {path}")
+        if kind not in DIR_KINDS | FILE_OR_DIR_KINDS and not path.is_file():
+            raise PMError(f"Файл не знайдено: {path}")
+        if kind == "tracker-csv" and path.suffix.lower() != ".csv":
+            raise PMError("Вивантаження трекера має бути файлом CSV.")
+        if store.root.resolve() == path or store.root.resolve() in path.parents:
+            raise PMError("Джерело не може лежати всередині сховища плагіна.")
     data = read_json(sources_file(store), {"sources": {}})
-    src = {"kind": kind, "path": str(path), "mode": args.mode, "consent": True,
+    src = {"kind": kind, "path": str(path) if path else None, "mode": args.mode, "consent": True,
            "consented_at": now().isoformat(), "last_sync": None, "last_sections": {}}
-    if kind == "grow-decisions":
-        src["me"] = [x.strip().lower() for x in (args.me or "").split(",") if x.strip()]
+    if kind in ME_KINDS:
+        src["me"] = me
+    if is_connector(kind):
+        src["connector"] = (args.connector or "").strip() or None
+        src["seen"] = []
     data["sources"][kind] = src
     with store.tx("observe.connect", kind) as tx:
         tx.write_json(sources_file(store), data)
-    shown = {k: v for k, v in src.items() if k != "me"}
-    if kind == "grow-decisions":
-        shown["me_set"] = bool(src["me"])
+    shown = {k: v for k, v in src.items() if k not in ("me", "seen")}
+    if kind in ME_KINDS:
+        shown["me_set"] = bool(me)
     return {"status": "connected", "source": shown}
 
 
@@ -1538,7 +1574,8 @@ def cmd_observe_list(store: Store, args) -> dict:
     store.require()
     data = read_json(sources_file(store), {"sources": {}})
     rows = [{"source": sid, "kind": s.get("kind", "local-context"), "name": SOURCE_KINDS.get(s.get("kind", "local-context")),
-             "path": s["path"], "mode": s.get("mode"), "consent": s.get("consent"), "last_sync": s.get("last_sync")}
+             "path": s.get("path"), "connector": s.get("connector"), "mode": s.get("mode"), "consent": s.get("consent"),
+             "last_sync": s.get("last_sync")}
             for sid, s in data["sources"].items()]
     return {"count": len(rows), "sources": rows, "available": SOURCE_KINDS}
 
@@ -1622,6 +1659,112 @@ def scan_grow(store: Store, data: dict, sid: str, src: dict, args) -> dict:
     return result
 
 
+def _mtime_date(path: Path) -> str:
+    """When the file last changed, never later than the plugin's clock."""
+    return min(dt.datetime.fromtimestamp(path.stat().st_mtime).date(), now().date()).isoformat()
+
+
+def _text_files(path: Path, suffixes: set[str]) -> list[Path]:
+    files = [path] if path.is_file() else sorted(f for f in path.rglob("*") if f.is_file())
+    return [f for f in files if f.suffix.lower() in suffixes and not f.name.startswith(("_", "."))]
+
+
+def scan_more(store: Store, data: dict, sid: str, src: dict, args) -> dict:
+    """Stage 0.6 file sources: meetings, 360, tracker export. Read only; facts about the user, others redacted."""
+    import pm_sources  # local module next to this script
+    path = Path(src["path"])
+    if not path.exists():
+        return {"status": "unavailable", "source": sid,
+                "message": f"Джерело недоступне: {path}. Пропускаю, робота триває."}
+    me = src.get("me") or []
+    as_of = today()
+    items: dict[str, dict] = {}
+    extra: dict = {}
+    if src["kind"] == "meetings":
+        for f in _text_files(path, TEXT_SUFFIXES):
+            key = f.relative_to(path).as_posix()
+            items[key] = pm_sources.meeting_facts(f.read_text(encoding="utf-8", errors="replace"), f.name, me,
+                                                  _mtime_date(f), args.max_chars)
+        note = ("Лише твої репліки; репліки інших тільки пораховано, відомі імена замінено на «[учасник]». "
+                "Частка мовлення і питання — сигнали, а не оцінка.")
+    elif src["kind"] == "feedback-360":
+        for f in _text_files(path, TEXT_SUFFIXES | {".csv"}):
+            key = f.name if path.is_file() else f.relative_to(path).as_posix()
+            text = f.read_text(encoding="utf-8", errors="replace")
+            parsed = (pm_sources.feedback_360_csv(text, _mtime_date(f)) if f.suffix.lower() == ".csv"
+                      else pm_sources.feedback_360_md(text, _mtime_date(f)))
+            items[key] = parsed
+        note = ("Відгуки без авторів: рядки з іменем і контактами прибрано, лишилась роль. "
+                "Тема рахується, коли її повторюють кілька респондентів; висновків про авторів не роби.")
+    else:
+        result = pm_sources.tracker_facts(path.read_text(encoding="utf-8", errors="replace"), me, now().date())
+        if result["columns_missing"]:
+            return {"status": "columns-missing", "source": sid, "missing": result["columns_missing"],
+                    "message": "У вивантаженні не знайшов потрібних стовпців: " + ", ".join(result["columns_missing"])
+                               + ". Попроси користувача вивантажити з назвою, виконавцем і статусом."}
+        items = result["items"]
+        extra = {"my_tasks_total": result["mine"]}
+        as_of = _mtime_date(path)
+        note = ("Факти лише про твої задачі по місяцях і що відкрито зараз. Кількість задач рівня не відкриває: "
+                "шукай у назвах ситуації зі складністю, залежностями чи поверненнями.")
+    changed, guard, hashes = changed_items(src, items)
+    result = {"status": "ok", "source": sid, "kind": src["kind"], "as_of": as_of, "note": note,
+              "items_total": len(items), "changed": changed, "items": [dict(items[k], key=k) for k in changed],
+              "mass_removal_guard": guard, **extra}
+    if guard:
+        result["message"] = (f"У джерелі стало помітно менше записів ({len(hashes)} замість {len(src.get('last_sections') or {})}). "
+                             "Нічого не видаляю: спитай користувача, що сталося.")
+    if not args.dry_run and not guard:
+        src["last_sync"] = now().isoformat()
+        src["last_sections"] = hashes
+        with store.tx("observe.scan", sid) as tx:
+            tx.write_json(sources_file(store), data)
+    return result
+
+
+def scan_connector(sid: str, src: dict) -> dict:
+    """Connector sources are fetched by the skill through the host's connector; the script gives the window and rules."""
+    import pm_sources
+    since = src.get("last_sync") or (now() - dt.timedelta(days=30)).isoformat()
+    return {"status": "agent-fetch", "source": sid, "kind": src["kind"], "connector": src.get("connector"),
+            "since": since[:10], "me_set": bool(src.get("me")), "seen_count": len(src.get("seen") or []),
+            "rules": pm_sources.CONNECTOR_RULES[src["kind"]],
+            "next": "Прочитай через конектор за правилами, звір ідентифікатори через `observe-seen`, "
+                    "зроби виписки (`observe-add`), тоді `observe-seen --mark`."}
+
+
+def _seen_hash(item: str) -> str:
+    return hashlib.sha256(item.encode()).hexdigest()[:16]
+
+
+def cmd_observe_seen(store: Store, args) -> dict:
+    """Which items of a connector source were already processed. Only hashes of their ids are stored."""
+    store.require()
+    data = read_json(sources_file(store), {"sources": {}})
+    src = data["sources"].get(args.source)
+    if not src or not src.get("consent"):
+        raise PMError(f"Джерело {args.source} не підключено або згоду відкликано.")
+    if not is_connector(src.get("kind", "")):
+        raise PMError("observe-seen лише для джерел через конектор: файлові джерела стежать за змінами самі.")
+    raw = args.items if args.items is not None else read_input(None)
+    items = [x.strip() for x in raw.split(",")] if isinstance(raw, str) else [str(x).strip() for x in raw or []]
+    items = [x for x in items if x]
+    seen = list(src.get("seen") or [])
+    known = set(seen)
+    new = [x for x in items if _seen_hash(x) not in known]
+    result = {"source": args.source, "new": new, "already": [x for x in items if _seen_hash(x) in known]}
+    if args.mark:
+        seen += [_seen_hash(x) for x in new]
+        src["seen"] = seen[-5000:]
+        src["last_sync"] = now().isoformat()
+        with store.tx("observe.seen", args.source) as tx:
+            tx.write_json(sources_file(store), data)
+        result["status"] = "marked"
+    else:
+        result["status"] = "checked"
+    return result
+
+
 def cmd_observe_scan(store: Store, args) -> dict:
     """Read a connected source (read only) and return what changed since the last sync."""
     store.require()
@@ -1630,7 +1773,12 @@ def cmd_observe_scan(store: Store, args) -> dict:
     src = data["sources"].get(sid)
     if not src or not src.get("consent"):
         raise PMError(f"Джерело {sid} не підключено або згоду відкликано.")
-    if src.get("kind", "local-context") != "local-context":
+    kind = src.get("kind", "local-context")
+    if is_connector(kind):
+        return scan_connector(sid, src)
+    if kind in ("meetings", "feedback-360", "tracker-csv"):
+        return scan_more(store, data, sid, src, args)
+    if kind != "local-context":
         return scan_grow(store, data, sid, src, args)
     path = Path(src["path"])
     if not path.is_file():
@@ -1672,7 +1820,13 @@ def cmd_observe_add(store: Store, args) -> dict:
     saved = []
     with store.tx("observe.add", f"{len(items)} виписок") as tx:
         for raw in items:
-            raw = dict(raw, kind=raw.get("kind", "artifact"), origin="observe")
+            source = raw.get("source", "local-context")
+            allowed = OBSERVE_KINDS.get(source, ("artifact",))
+            kind = raw.get("kind") or allowed[0]
+            if kind not in allowed:
+                raise PMError(f"Виписка з джерела {source} може мати тип лише {', '.join(allowed)}, а не {kind}: "
+                              "зовнішнім доказ робить зовнішнє джерело, а не позначка.")
+            raw = dict(raw, kind=kind, origin="observe")
             ev = validate_evidence(fw, raw)
             ev["id"] = new_id("ex")
             ev["source"] = raw.get("source", "local-context")
@@ -2026,9 +2180,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skill", required=True)
     p.add_argument("--material", help="id матеріалів через кому")
     p = add("observe-connect", cmd_observe_connect)
-    p.add_argument("--path", required=True)
+    p.add_argument("--path", help="файл чи тека; для джерел через конектор не потрібен")
     p.add_argument("--kind", choices=list(SOURCE_KINDS), default="local-context")
-    p.add_argument("--me", help="як тебе записано в журналі рішень (імʼя чи адреса), через кому")
+    p.add_argument("--me", help="як тебе записано в джерелі (імʼя чи адреса), через кому")
+    p.add_argument("--connector", help="назва конектора хоста, через який читати (для джерел через конектор)")
     p.add_argument("--mode", choices=["on-demand", "daily"], default="on-demand")
     add("observe-list", cmd_observe_list)
     p = add("observe-revoke", cmd_observe_revoke)
@@ -2038,6 +2193,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source", default="local-context", choices=list(SOURCE_KINDS))
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-chars", type=int, default=4000)
+    p = add("observe-seen", cmd_observe_seen)
+    p.add_argument("--source", required=True, choices=[k for k in SOURCE_KINDS if is_connector(k)])
+    p.add_argument("--items", help="ідентифікатори через кому; без цього — JSON-список у stdin")
+    p.add_argument("--mark", action="store_true", help="записати як оброблені")
     p = add("observe-add", cmd_observe_add)
     p.add_argument("--file")
     add("observe-review", cmd_observe_review)

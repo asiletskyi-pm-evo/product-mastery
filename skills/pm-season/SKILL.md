@@ -9,6 +9,8 @@ description: Сезон розвитку ПМа на пів року — фок�
 
 ## Перед стартом
 
+> **Шляхи.** `references/…`, `scripts/…` і `data/…` лежать у корені плагіна, а не в теці цього скіла: це `${CLAUDE_PLUGIN_ROOT}`, якщо хост його підставив, інакше тека на два рівні вище (`../../`). Без прочитаних протоколів не продовжуй.
+
 1. Прочитай `references/tone.md`, `references/evidence-rules.md`, `references/quests.md`, `references/script.md`. Поле `game_mode` у відповіді скрипта визначає, чи можна згадувати XP і значки.
 2. `pm.py status` (якщо сховища немає — `pm.py init`). `pm.py observe-due`: якщо пора, спершу запропонуй синхронізацію (`pm-observe`).
 

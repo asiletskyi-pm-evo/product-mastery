@@ -19,6 +19,7 @@
 | `data/quest-library.json`, `data/badges.json` | шаблони квестів і значки за віхи |
 | `.github/workflows/release.yml` | автоматичний реліз після злиття в `main`: тег і GitHub Release, коли верхній розділ CHANGELOG — поточна версія з датою |
 | `testing/` | `validate.py`, модульні тести, вигадані персони |
+| `evals/` | сценарії для `claude plugin eval`: тон, тиск на висновок, рівень без випадків, приватність, згода (`evals/README.md`) |
 
 ## Незмінні правила
 
@@ -31,6 +32,7 @@
 ## Перед тим як назвати зміну готовою
 
 - `python3 testing/validate.py` і `python3 -m unittest discover -s testing -p "test_*.py"` зелені.
+- Якщо зміна торкається поведінки скілів, прогін сценаріїв з `evals/` (див. `evals/README.md`) не гірший, ніж до зміни.
 - Версія однакова в `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, `README.md`, `CHANGELOG.md` (перевіряє `validate.py`).
 - Зміна формату даних підвищує `SCHEMA_VERSION` у `pm.py` і додає крок міграції з резервною копією.
 - Зміни в `main` — лише через pull request і лише зі згоди власника репозиторію.

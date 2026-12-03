@@ -9,6 +9,8 @@ description: Квести сезону ПМа — видати «Практик�
 
 ## Перед стартом
 
+> **Шляхи.** `references/…`, `scripts/…` і `data/…` лежать у корені плагіна, а не в теці цього скіла: це `${CLAUDE_PLUGIN_ROOT}`, якщо хост його підставив, інакше тека на два рівні вище (`../../`). Без прочитаних протоколів не продовжуй.
+
 1. Прочитай `references/tone.md`, `references/quests.md`, `references/evidence-rules.md`, `references/script.md`.
 2. `pm.py status`. Якщо сезону немає — спершу `pm-season`.
 

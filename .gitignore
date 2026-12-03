@@ -3,3 +3,4 @@ __pycache__/
 .DS_Store
 # local list of terms the privacy scanner must never see in the repo; never committed
 .privacy-terms
+evals/results/

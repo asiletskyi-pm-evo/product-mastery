@@ -167,6 +167,7 @@ def check_quests_and_badges() -> None:
 
 TEXT_SUFFIXES = {".md", ".json", ".py", ".yml", ".yaml", ".txt", ".html", ".css", ".js", ".sh"}
 SKIP_DIRS = {".git", "__pycache__"}
+GENERATED = ("evals/results",)  # local eval reports, ignored by git
 ALLOWED_HOSTS = {"github.com", "keepachangelog.com", "semver.org", "claude.ai", "claude.com", "www.w3.org"}
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PHONE = re.compile(r"(?<![\w.])\+?\d[\d\s()-]{8,}\d(?![\w.])")
@@ -207,6 +208,8 @@ def check_privacy() -> int:
     count = 0
     for path in ROOT.rglob("*"):
         if not path.is_file() or any(p in SKIP_DIRS for p in path.parts) or path.name == ".privacy-terms":
+            continue
+        if path.relative_to(ROOT).as_posix().startswith(GENERATED):
             continue
         if path.suffix not in TEXT_SUFFIXES:
             continue

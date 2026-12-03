@@ -53,3 +53,7 @@ python3 -m unittest discover -s testing -p "test_*.py"
 ```
 
 Правила роботи з репозиторієм — `AGENTS.md`. Зміни — `CHANGELOG.md`.
+
+## Ліцензія
+
+[Apache-2.0](LICENSE).

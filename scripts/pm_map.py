@@ -136,7 +136,10 @@ def _badges(badges: list[dict]) -> str:
 
 
 def _score(row: dict):
-    return row["cases"] if row.get("cases") is not None else row.get("self")
+    for key in ("context", "cases", "self"):
+        if row.get(key) is not None:
+            return row[key]
+    return None
 
 
 def _radar(fw: dict, assessments: list[dict]) -> str:

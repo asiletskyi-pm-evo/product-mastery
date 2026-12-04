@@ -234,7 +234,7 @@ class TestQuests(Base):
         (self.home / ".schema-version").write_text("1\n")
         r = self.pm("status")
         self.assertEqual(r["evidence_total"], 1)
-        self.assertEqual((self.home / ".schema-version").read_text().strip(), "2")
+        self.assertEqual((self.home / ".schema-version").read_text().strip(), "3")  # straight to the current format
         self.assertTrue((self.home / "quests").is_dir())
         self.assertTrue(any(p.name.endswith("before-migration-v1") for p in (self.home / "backups").iterdir()))
 
@@ -778,3 +778,144 @@ class TestMoreSources(Base):
         self.assertEqual(self.pm("observe-review")["extracts"][0]["kind"], "review360")
         bad = self.pm("observe-add", stdin={"extracts": [dict(ex, source="feedback-360", kind="artifact")]}, ok=False)
         self.assertEqual(bad["status"], "error")
+
+
+class TestTestMode(Base):
+    """0.7: a test run works on its own store; the real store and the Grow PM profile stay as they were."""
+
+    def snapshot(self, root):
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+    def test_real_store_untouched(self):
+        self.start()
+        self.add(PERSONA["evidence"][0])
+        before = self.snapshot(self.home)
+        r = self.pm("test-start")
+        self.assertEqual((r["status"], r["from"], r["run"]), ("started", "empty", 1))
+        self.assertTrue(r["test_mode"])
+        self.assertEqual(self.pm("status")["initialized"], False)  # a fresh store, like a new user
+        self.pm("init")
+        self.pm("profile-set", "--stage", "junior")
+        self.add(PERSONA["evidence"][1])
+        self.pm("assess-save", stdin={"scores": [{"id": "decisions", "self": 4}]})
+        self.pm("undo")
+        self.assertEqual(self.snapshot(self.home), before)
+        self.assertTrue((self.tmp / "pm-test" / "store" / "profile.json").exists())
+        stop = self.pm("test-stop")
+        self.assertEqual(stop["status"], "stopped")
+        self.assertNotIn("test_mode", stop)
+        self.assertEqual(self.pm("status")["profile"]["stage"], "middle")
+        self.assertEqual(self.snapshot(self.home), before)
+
+    def test_from_real_is_a_copy(self):
+        self.start()
+        before = self.snapshot(self.home)
+        r = self.pm("test-start", "--from-real")
+        self.assertEqual(r["from"], "real")
+        self.assertEqual(self.pm("status")["profile"]["stage"], "middle")
+        self.pm("profile-set", "--stage", "lead")
+        self.assertEqual(self.snapshot(self.home), before)
+        again = self.pm("test-start")
+        self.assertEqual(again["status"], "active")
+
+    def test_reset_starts_next_run_and_keeps_notes(self):
+        self.pm("init")
+        self.pm("test-start")
+        self.pm("init")
+        self.pm("profile-set", "--stage", "lead")
+        note = self.pm("test-note", stdin={"skill": "pm-assess", "step": "онбординг", "text": "Опитування почалось до згоди на джерела"})
+        self.assertEqual((note["note"]["run"], note["total"]), (1, 1))
+        bad = self.pm("test-note", stdin={"text": "пиши на someone" + "@" + "example.org"}, ok=False)
+        self.assertEqual(bad["status"], "error")
+        r = self.pm("test-reset")
+        self.assertEqual((r["status"], r["run"], r["from"]), ("restarted", 2, "empty"))
+        self.assertFalse(self.pm("status")["initialized"])
+        notes = self.pm("test-notes")
+        self.assertEqual(notes["count"], 1)
+        self.assertEqual(self.pm("test-notes", "--run", "2")["count"], 0)
+        status = self.pm("test-status")
+        self.assertEqual((status["active"], status["run"], status["runs"]), (True, 2, 2))
+        self.pm("test-stop", "--discard")
+        self.assertFalse((self.tmp / "pm-test" / "store").exists())
+        self.assertEqual(self.pm("test-notes")["count"], 1)
+        self.assertEqual(self.pm("test-notes", "--clear")["removed"], 1)
+
+    def test_note_only_in_test_mode(self):
+        self.pm("init")
+        r = self.pm("test-note", stdin={"text": "щось"}, ok=False)
+        self.assertIn("тестовому режимі", r["message"])
+        self.assertEqual(self.pm("test-stop")["status"], "inactive")
+
+    def test_status_notices_plugin_update(self):
+        self.pm("test-start")
+        active = self.tmp / "pm-test" / "active.json"
+        state = json.loads(active.read_text(encoding="utf-8"))
+        state["version"] = "0.0.1"
+        active.write_text(json.dumps(state), encoding="utf-8")
+        self.assertIn("test-reset", self.pm("test-status")["notice"])
+
+    def test_test_folder_cannot_hold_real_store(self):
+        self.pm("init")
+        self.env["PM_TEST_HOME"] = str(self.home / "inside")
+        r = self.pm("test-start", ok=False)
+        self.assertIn("PM_TEST_HOME", r["message"])
+
+    def test_growth_goes_to_a_copy(self):
+        profile = self.tmp / "grow" / "local-context.md"
+        profile.parent.mkdir(parents=True)
+        shutil.copy(FIX / "grow-pm" / "local-context.md", profile)
+        original = profile.read_text(encoding="utf-8")
+        self.pm("test-start")
+        self.start()
+        self.add(PERSONA["evidence"][0])
+        plan = self.pm("growth-plan", "--target", str(profile))
+        self.assertIn("pm-test", plan["target"])
+        r = self.pm("growth-write", "--target", str(profile), "--confirm", plan["confirm"])
+        self.assertEqual(r["status"], "written")
+        copy = Path(r["target"])
+        self.assertIn("<!-- generated:begin id=growth v=1 -->", copy.read_text(encoding="utf-8"))
+        self.assertEqual(profile.read_text(encoding="utf-8"), original)
+        self.assertEqual(self.pm("growth-undo")["status"], "restored")
+        self.assertEqual(profile.read_text(encoding="utf-8"), original)
+
+
+class TestAssessContext(Base):
+    """0.7: a diagnostic weighs the facts of the user's own work first."""
+
+    def test_context_score_drives_the_gap(self):
+        self.start()
+        r = self.pm("assess-save", stdin={"sources": ["meetings", "grow-decisions"], "scores": [
+            {"id": "decisions", "self": 4, "context": 2, "context_facts": 3, "cases": 4},
+            {"id": "autonomy", "self": 3, "cases": 2},
+            {"id": "experiments", "self": 3}]})
+        self.assertEqual(r["from_context"], ["decisions"])
+        self.assertEqual(r["words_only"], ["experiments"])
+        self.assertEqual([(g["id"], g["gap"], g["basis"]) for g in r["largest_gaps"]],
+                         [("decisions", 2, "context"), ("autonomy", 1, "cases")])
+        saved = json.loads(Path(r["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(saved["sources"], ["meetings", "grow-decisions"])
+
+    def test_context_needs_facts_and_known_sources(self):
+        self.start()
+        r = self.pm("assess-save", stdin={"scores": [{"id": "decisions", "self": 4, "context": 2}]}, ok=False)
+        self.assertIn("context_facts", r["message"])
+        r = self.pm("assess-save", stdin={"sources": ["diary"], "scores": [{"id": "decisions", "self": 4}]}, ok=False)
+        self.assertIn("diary", r["message"])
+
+    def test_status_counts_assessments(self):
+        self.start()
+        self.assertEqual(self.pm("status")["assessments_total"], 0)
+        self.pm("assess-save", stdin={"scores": [{"id": "decisions", "self": 4}]})
+        self.assertEqual(self.pm("status")["assessments_total"], 1)
+
+    def test_migration_v2_fills_old_assessments(self):
+        self.start()
+        old = self.home / "seasons" / "2026-H2" / "assessment-2026-10-01.json"
+        old.write_text(json.dumps({"date": "2026-10-01", "scores": [
+            {"id": "decisions", "self": 4, "cases": 3}, {"id": "autonomy", "self": 3, "cases": None}]}), encoding="utf-8")
+        (self.home / ".schema-version").write_text("2\n")
+        self.pm("status")
+        self.assertEqual((self.home / ".schema-version").read_text().strip(), "3")
+        rows = json.loads(old.read_text(encoding="utf-8"))["scores"]
+        self.assertEqual([(r["context"], r["basis"]) for r in rows], [(None, "cases"), (None, "words")])
+        self.assertTrue(any("before-migration-v2" in p.name for p in (self.home / "backups").iterdir()))

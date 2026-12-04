@@ -21,7 +21,7 @@ import sys
 import uuid
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FRAMEWORK = PLUGIN_ROOT / "data" / "default-framework.json"
 QUEST_LIBRARY = PLUGIN_ROOT / "data" / "quest-library.json"
@@ -63,8 +63,29 @@ def today() -> str:
     return now().date().isoformat()
 
 
-def home() -> Path:
+def real_home() -> Path:
+    """The user's own store: ~/.product-mastery/ or PM_HOME."""
     return Path(os.environ.get("PM_HOME") or Path.home() / ".product-mastery").expanduser()
+
+
+def test_root() -> Path:
+    """The test-mode folder, beside the real store: ~/.product-mastery-test/ (or PM_TEST_HOME)."""
+    raw = os.environ.get("PM_TEST_HOME")
+    if raw:
+        return Path(raw).expanduser()
+    real = real_home()
+    return real.with_name(real.name + "-test")
+
+
+def test_state() -> dict | None:
+    """The running test, or None. While it runs every command works on the test store."""
+    return read_json(test_root() / "active.json")
+
+
+def home() -> Path:
+    if test_state():
+        return test_root() / "store"
+    return real_home()
 
 
 def out(obj) -> None:
@@ -216,6 +237,16 @@ def migrate(store: Store, version: int) -> None:
         if version == 1:
             # v2: quests of the season live in their own folder; evidence may point to a quest.
             store.p("quests").mkdir(parents=True, exist_ok=True)
+        if version == 2:
+            # v3: a diagnostic row also carries the score from the facts of the user's context.
+            for path in sorted(store.p("seasons").glob("*/assessment-*.json")):
+                record = read_json(path, {}) or {}
+                for row in record.get("scores", []):
+                    row.setdefault("context", None)
+                    row.setdefault("context_facts", 0)
+                    row.setdefault("basis", "cases" if row.get("cases") is not None else "words")
+                record.setdefault("sources", [])
+                path.write_text(dumps(record), encoding="utf-8")
         version += 1
         store.p(".schema-version").write_text(f"{version}\n")
 
@@ -583,6 +614,7 @@ def cmd_status(store: Store, args) -> dict:
     season = current_season(store)
     evidence = all_evidence(store)
     pending = list(store.p("observe", "pending").glob("*.json"))
+    sources = (read_json(store.p("observe", "sources.json"), {}) or {}).get("sources", {})
     result = {
         "initialized": True,
         "home": str(store.root),
@@ -590,6 +622,8 @@ def cmd_status(store: Store, args) -> dict:
         "framework": fw.get("name"),
         "evidence_total": len(evidence),
         "observe_pending": len(pending),
+        "observe_sources": len(sources),
+        "assessments_total": len(list(store.p("seasons").glob("*/assessment-*.json"))),
         "season": None,
     }
     if season:
@@ -667,20 +701,31 @@ def cmd_assess_save(store: Store, args) -> dict:
     for r in rows:
         item = check_skill(fw, r["id"])
         self_score = int(r["self"])
-        cases = r.get("cases")
+        cases, context = r.get("cases"), r.get("context")
         cases = int(cases) if cases is not None else None
-        for v in (self_score, cases):
+        context = int(context) if context is not None else None
+        for v in (self_score, cases, context):
             if v is not None and v not in range(1, 6):
                 raise PMError("Оцінки мають бути від 1 до 5.")
+        facts = int(r.get("context_facts") or 0)
+        if context is not None and facts < 1:
+            raise PMError(f"Оцінка за контекстом для {r['id']} без фактів: вкажи context_facts — скільки виписок за нею.")
+        # The facts of the user's own work weigh first, then the cases; without both it is words only.
+        basis = "context" if context is not None else ("cases" if cases is not None else "words")
+        anchor = context if context is not None else cases
         clean.append({
-            "id": r["id"], "type": item["type"], "self": self_score, "cases": cases,
-            "words_only": cases is None,
-            "gap": (self_score - cases) if cases is not None else None,
+            "id": r["id"], "type": item["type"], "self": self_score, "context": context, "context_facts": facts,
+            "cases": cases, "basis": basis, "words_only": basis == "words",
+            "gap": (self_score - anchor) if anchor is not None else None,
             "note": str(r.get("note", "")).strip(),
         })
     sid = data.get("season") or season_id_for(now().date())
+    sources = [str(x) for x in data.get("sources", [])]
+    unknown = [x for x in sources if x not in SOURCE_KINDS]
+    if unknown:
+        raise PMError(f"Невідоме джерело: {', '.join(unknown)}. Можливі: {', '.join(SOURCE_KINDS)}.")
     record = {"date": today(), "season": sid, "duration_min": data.get("duration_min"),
-              "cases_used": data.get("cases_used", []), "scores": clean,
+              "sources": sources, "cases_used": data.get("cases_used", []), "scores": clean,
               "proposed_focus": data.get("proposed_focus", [])}
     text = " ".join([c["note"] for c in clean] + [str(x) for x in record["cases_used"]])
     problems = privacy_problems(text)
@@ -691,6 +736,7 @@ def cmd_assess_save(store: Store, args) -> dict:
         tx.write_json(path, record)
     gaps = sorted([c for c in clean if c["gap"] and c["gap"] > 0], key=lambda c: -c["gap"])
     return {"status": "saved", "path": str(path), "largest_gaps": gaps[:3],
+            "from_context": [c["id"] for c in clean if c["basis"] == "context"],
             "words_only": [c["id"] for c in clean if c["words_only"]]}
 
 
@@ -1928,6 +1974,16 @@ def growth_target(store: Store, raw: str | None) -> Path:
     for root, label in ((store.root.resolve(), "сховища Product Mastery"), (PLUGIN_ROOT.resolve(), "самого плагіна")):
         if path == root or root in path.parents:
             raise PMError(f"Файл лежить усередині {label}. Потрібен твій профіль Grow PM.")
+    if test_state():
+        # In a test run the profile is never touched: the block goes into a copy in the test folder.
+        copies = (test_root() / "grow-pm").resolve()
+        if copies in path.parents:
+            return path
+        copy = copies / path.name
+        if not copy.exists():
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, copy)
+        return copy
     return path
 
 
@@ -2035,6 +2091,137 @@ def cmd_growth_remove(store: Store, args) -> dict:
     tmp.write_text(new, encoding="utf-8")
     tmp.replace(target)
     return {"status": "removed", "target": str(target)}
+
+
+# -------- test mode
+
+def _inside(a: Path, b: Path) -> bool:
+    a, b = a.resolve(), b.resolve()
+    return a == b or b in a.parents
+
+
+def _test_check_roots() -> tuple[Path, Path]:
+    root, real = test_root(), real_home()
+    if _inside(root, real) or _inside(real, root):
+        raise PMError("Тестова тека не може лежати в твоєму сховищі чи містити його. Задай іншу в PM_TEST_HOME.")
+    return root, real
+
+
+def _test_history(root: Path) -> list[dict]:
+    path = root / "history.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _test_begin(from_real: bool) -> dict:
+    """A fresh test store: empty, or a copy of the real one. The real store is only read."""
+    root, real = _test_check_roots()
+    sandbox = root / "store"
+    if sandbox.exists():
+        shutil.rmtree(sandbox)
+    shutil.rmtree(root / "grow-pm", ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    copied = False
+    if from_real and (real / ".schema-version").exists():
+        shutil.copytree(real, sandbox, ignore=shutil.ignore_patterns("backups"))
+        copied = True
+    run = len(_test_history(root)) + 1
+    state = {"run": run, "started": now().isoformat(), "from": "real" if copied else "empty",
+             "version": plugin_version(), "real_store": str(real)}
+    with (root / "history.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(state, ensure_ascii=False) + "\n")
+    (root / "active.json").write_text(dumps(state), encoding="utf-8")
+    result = dict(state, store=str(sandbox))
+    if from_real and not copied:
+        result["notice"] = "Справжнього сховища ще немає, тож тест починається з порожнього."
+    return result
+
+
+def cmd_test_start(store: Store, args) -> dict:
+    """Start a test run: every command works on a separate store until test-stop. The real data stays as it is."""
+    state = test_state()
+    if state:
+        return dict(state, status="active", store=str(test_root() / "store"),
+                    message="Тест уже йде. Почати спочатку: `pm.py test-reset`.")
+    result = _test_begin(args.from_real)
+    return dict(result, status="started",
+                message="Тестовий режим увімкнено. Усі записи йдуть у тестову теку, твоє сховище не змінюється.")
+
+
+def cmd_test_reset(store: Store, args) -> dict:
+    """Throw the test store away and start the next run, e.g. after a plugin update. Notes stay."""
+    state = test_state()
+    if not state:
+        raise PMError("Тестовий режим не увімкнено. Увімкнути: `pm.py test-start`.")
+    from_real = args.from_real or (state.get("from") == "real" and not args.empty)
+    return dict(_test_begin(from_real), status="restarted")
+
+
+def cmd_test_stop(store: Store, args) -> dict:
+    root = test_root()
+    state = test_state()
+    if not state:
+        return {"status": "inactive", "message": "Тестовий режим і так вимкнено."}
+    (root / "active.json").unlink()
+    if args.discard:
+        shutil.rmtree(root / "store", ignore_errors=True)
+        shutil.rmtree(root / "grow-pm", ignore_errors=True)
+    return {"status": "stopped", "run": state.get("run"), "discarded": bool(args.discard), "home": str(real_home()),
+            "notes": len(_test_notes(root)),
+            "message": "Тестовий режим вимкнено, далі команди працюють з твоїм сховищем."}
+
+
+def _test_notes(root: Path) -> list[dict]:
+    path = root / "notes.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def cmd_test_status(store: Store, args) -> dict:
+    root = test_root()
+    state = test_state()
+    result = {"active": bool(state), "real_store": str(real_home()), "test_folder": str(root),
+              "version_now": plugin_version(), "runs": len(_test_history(root)), "notes": len(_test_notes(root))}
+    if state:
+        result.update(run=state.get("run"), started=state.get("started"), started_from=state.get("from"),
+                      version_started=state.get("version"), store=str(root / "store"))
+        if state.get("version") != result["version_now"]:
+            result["notice"] = ("Плагін оновився після початку цього прогону. "
+                                "Щоб пройти процес новою версією з чистого аркуша: `pm.py test-reset`.")
+    return result
+
+
+def cmd_test_note(store: Store, args) -> dict:
+    """A remark about the plugin itself, made during a test run: what went wrong and where."""
+    state = test_state()
+    if not state:
+        raise PMError("Зауваження пишуться лише в тестовому режимі. Увімкнути: `pm.py test-start`.")
+    data = read_input(args.file)
+    text = str(data.get("text", "")).strip()
+    if not text:
+        raise PMError("Порожнє зауваження: потрібне поле text.")
+    step = str(data.get("step", "")).strip()
+    problems = privacy_problems(text + " " + step)
+    if problems:
+        raise PMError("У зауваженні є персональні дані (" + ", ".join(problems) + "). Опиши без них.")
+    note = {"at": now().isoformat(), "run": state.get("run"), "version": plugin_version(),
+            "skill": str(data.get("skill", "")).strip(), "step": step, "text": text}
+    with (test_root() / "notes.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(note, ensure_ascii=False) + "\n")
+    return {"status": "saved", "note": note, "total": len(_test_notes(test_root()))}
+
+
+def cmd_test_notes(store: Store, args) -> dict:
+    root = test_root()
+    notes = _test_notes(root)
+    if args.clear:
+        (root / "notes.jsonl").unlink(missing_ok=True)
+        return {"status": "cleared", "removed": len(notes)}
+    if args.run:
+        notes = [n for n in notes if n.get("run") == args.run]
+    return {"count": len(notes), "notes": notes}
 
 
 # -------- journal
@@ -2212,6 +2399,19 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "growth-plan":
             p.add_argument("--confirm", help="код показаних змін з growth-plan")
     add("growth-undo", cmd_growth_undo)
+    p = add("test-start", cmd_test_start)
+    p.add_argument("--from-real", dest="from_real", action="store_true", help="почати з копії твого сховища")
+    p = add("test-reset", cmd_test_reset)
+    p.add_argument("--from-real", dest="from_real", action="store_true")
+    p.add_argument("--empty", action="store_true", help="почати з порожнього, навіть якщо прогін був з копії")
+    p = add("test-stop", cmd_test_stop)
+    p.add_argument("--discard", action="store_true", help="видалити тестове сховище й тестові копії профілю")
+    add("test-status", cmd_test_status)
+    p = add("test-note", cmd_test_note)
+    p.add_argument("--file")
+    p = add("test-notes", cmd_test_notes)
+    p.add_argument("--run", type=int)
+    p.add_argument("--clear", action="store_true")
     p = add("journal", cmd_journal)
     p.add_argument("--limit", type=int, default=20)
     p = add("undo", cmd_undo)
@@ -2226,10 +2426,16 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     store = Store(home())
     try:
-        out(args.fn(store, args))
+        result = args.fn(store, args)
+        if isinstance(result, dict) and test_state():
+            result["test_mode"] = True
+        out(result)
         return 0
     except PMError as e:
-        out({"status": "error", "message": str(e)})
+        err = {"status": "error", "message": str(e)}
+        if test_state():
+            err["test_mode"] = True
+        out(err)
         return 2
 
 
